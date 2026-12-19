@@ -47,6 +47,8 @@
 - `KATABUMP_COOKIES`：已登录账号的 Cookie，配置后优先用它直接进入 `/dashboard`，**跳过登录页和 Turnstile**；未生效/过期时自动回退账号密码登录
   - 获取方式：用 `tools/export_katabump_cookies.js` 在浏览器控制台导出（贴到 DevTools Console 运行；`katabump_s`/`kata_t` 若为 HttpOnly，按脚本内说明用 `kbCookiesFromCurl(\`...\`)` 从 Copy as cURL 文本里提取）
   - 也可以手动：DevTools → Network → 复制 `/dashboard` 请求的整行 `Cookie:` 值（`name=value; name2=value2`），或直接粘贴 JSON 对象/数组
+  - 使用前脚本会先用纯 HTTP 请求校验 `/dashboard` 的跳转链，自动剔除导致失效/重定向循环的 Cookie；全部无效时直接回退账号密码登录并打印原因
+  - **自动保存复用**：账号密码登录成功后会勾选 Remember me 并把会话 Cookie 保存到 `.session_cache/katabump_cookies.txt`，工作流通过 `actions/cache` 跨运行保存；下次运行即使没配 `KATABUMP_COOKIES`（或配置的已失效）也会自动用它免登录（仅单账号模式启用，缓存不会上传到 Artifact）
 - `TG_BOT_TOKEN`：Telegram Bot Token（通知可选）
 - `TG_CHAT_ID`：Telegram Chat ID（通知可选）
 - `NODE_ATTEMPTS`：每个账号的最大节点重试次数，默认 `3`（实际生效次数不超过可用节点数；单节点时恒为 1）
@@ -98,9 +100,9 @@
 
 工作流会上传 `renew-artifacts`，常见文件包括：
 
-- `screenshots/` 与 `*.png`：页面截图
+- `screenshots/` 与 `*.png`：页面截图（失败时另存同名 `.html` 页面源码）
 - `singbox.log`：代理日志（启用代理时）
-- `config.json`：代理生成配置（启用代理时）
+- 注意：`config.json`（含节点凭据）和 `.session_cache/`（含登录 Cookie）均不会上传到 Artifact
 
 ---
 

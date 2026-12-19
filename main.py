@@ -2,10 +2,12 @@
 # -*- coding: utf-8 -*-
 
 import os
+import re
 import json
 import time
 import subprocess
 import requests
+from urllib.parse import urljoin
 from seleniumbase import SB
 
 TG_CHAT_ID   = os.environ.get("TG_CHAT_ID") or ""
@@ -13,6 +15,14 @@ TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN") or ""
 
 BASE_URL = "https://dashboard.katabump.com"
 KATABUMP_COOKIES_RAW = os.environ.get("KATABUMP_COOKIES") or ""
+
+# 账密登录成功后自动保存会话 Cookie 的缓存位置（CI 里由 actions/cache 跨运行保存，
+# 已在 .gitignore 中忽略，不会上传到 artifact 或提交进仓库）
+COOKIE_CACHE_DIR  = ".session_cache"
+COOKIE_CACHE_FILE = os.path.join(COOKIE_CACHE_DIR, "katabump_cookies.txt")
+SESSION_COOKIE_NAMES = ("katabump_s", "kata_t")
+BROWSER_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 
 def load_accounts():
     raw = os.environ.get("USERS_JSON", "")
@@ -168,14 +178,17 @@ def _proxy_node_tags():
     return tags if len(tags) > 1 else []
 
 
+def _requests_proxies():
+    if os.environ.get("IS_PROXY", "false").lower() == "true":
+        proxy_str = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:8080"
+        return {"http": proxy_str, "https": proxy_str}
+    return None
+
+
 def _probe_exit_ip(timeout=20) -> str:
     """经代理查询当前出口 IP，用于判断切换节点是否真的生效。"""
     try:
-        proxies = None
-        if os.environ.get("IS_PROXY", "false").lower() == "true":
-            proxy_str = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:8080"
-            proxies = {"http": proxy_str, "https": proxy_str}
-        r = requests.get("https://api.ip.sb/ip", proxies=proxies, timeout=timeout)
+        r = requests.get("https://api.ip.sb/ip", proxies=_requests_proxies(), timeout=timeout)
         if r.status_code == 200:
             return r.text.strip()
         print(f"  ⚠️ 出口 IP 检测返回 HTTP {r.status_code}")
@@ -477,16 +490,10 @@ def _is_cloudflare_cookie(name: str) -> bool:
 
 def _inject_cookies(sb, cookies, site_cookies=None):
     """通过 CDP Network.setCookie 注入 Cookie。
-    尽量复用站点自己设置的 Cookie 的 domain/path（site_cookies），避免出现同名不同域的
-    重复 Cookie 导致登录态错乱（容易出现 ERR_TOO_MANY_REDIRECTS）。
-    返回 (成功数, 跳过数)。"""
+    katabump 站点下发的 katabump_s / kata_t 是 dashboard.katabump.com 的 host-only Cookie，
+    所以默认按 url 注入成同样的 host-only 形态；站点自己有同名 Cookie 时沿用其 domain/path，
+    确保覆盖而不是新增第二个同名 Cookie。返回 (成功数, 跳过数)。"""
     site_cookies = site_cookies or {}
-    fallback_domain = ""
-    for sc in site_cookies.values():
-        d = str(sc.get("domain") or "")
-        if "katabump.com" in d:
-            fallback_domain = d
-            break
     ok = 0
     skipped = 0
     for c in cookies:
@@ -499,68 +506,161 @@ def _inject_cookies(sb, cookies, site_cookies=None):
         params = {
             "name": str(name),
             "value": str(c.get("value")),
+            "url": BASE_URL + "/",
+            "path": c.get("path") or "/",
             "secure": True,
         }
         ref = site_cookies.get(name)
         if ref and ref.get("domain"):
+            # 站点已有同名 Cookie：用同 domain/path 覆盖，避免同名不同域
+            params.pop("url", None)
             params["domain"] = ref["domain"]
             params["path"] = c.get("path") or ref.get("path") or "/"
-        elif fallback_domain:
-            params["domain"] = fallback_domain
-            params["path"] = c.get("path") or "/"
-        else:
-            params["url"] = BASE_URL + "/"
-            params["path"] = c.get("path") or "/"
-        if c.get("httpOnly"):
+        if c.get("httpOnly") or (ref and ref.get("httpOnly")):
             params["httpOnly"] = True
         try:
-            sb.driver.execute_cdp_cmd("Network.setCookie", params)
+            res = sb.driver.execute_cdp_cmd("Network.setCookie", params)
+            if isinstance(res, dict) and res.get("success") is False:
+                print(f"  ⚠️ 注入 Cookie {name} 被浏览器拒绝: {res}")
+                continue
             ok += 1
         except Exception as e:
             print(f"  ⚠️ 注入 Cookie {name} 失败: {e}")
     return ok, skipped
 
 
+def _cookie_header(cookies) -> str:
+    return "; ".join(f"{c['name']}={c['value']}" for c in cookies if c.get("name"))
+
+
+def _http_probe_dashboard(cookies, max_hops=6):
+    """不经过浏览器，直接用 HTTP 请求 /dashboard 并观察跳转链，判断这组 Cookie 是否被
+    服务端接受。返回 (结果, 说明)：
+      ok           服务端直接返回 dashboard 页面（Cookie 有效）
+      invalid      被重定向到 /auth/login（Cookie 失效 / 被登出 / 被服务端清除）
+      loop         跳转链出现循环（例如 /dashboard ↔ /auth/login）
+      inconclusive 被 Cloudflare 质询或网络异常，无法判断"""
+    headers = {
+        "User-Agent": BROWSER_UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    cookie_header = _cookie_header(cookies)
+    if cookie_header:
+        headers["Cookie"] = cookie_header
+    url = BASE_URL + "/dashboard"
+    chain = []
+    seen = set()
+    try:
+        for _ in range(max_hops):
+            if url in seen:
+                chain.append("↻ " + url.replace(BASE_URL, ""))
+                return "loop", " → ".join(chain)
+            seen.add(url)
+            r = requests.get(url, headers=headers, proxies=_requests_proxies(),
+                             timeout=20, allow_redirects=False)
+            short = url.replace(BASE_URL, "") or "/"
+            if r.status_code in (301, 302, 303, 307, 308):
+                loc = r.headers.get("Location", "") or ""
+                chain.append(f"{r.status_code} {short} → {loc.replace(BASE_URL, '') or '?'}")
+                if not loc:
+                    return "inconclusive", " → ".join(chain)
+                url = urljoin(url, loc)
+                continue
+            chain.append(f"{r.status_code} {short}")
+            if r.status_code == 200:
+                if "/auth/login" in url:
+                    return "invalid", " → ".join(chain)
+                if url.startswith(BASE_URL + "/dashboard"):
+                    return "ok", " → ".join(chain)
+                return "inconclusive", " → ".join(chain) + "（跳到了非预期页面）"
+            body_head = (r.text or "")[:500].lower()
+            cf_mitigated = r.headers.get("cf-mitigated", "")
+            if (r.status_code in (403, 429, 503) or cf_mitigated
+                    or "just a moment" in body_head or "challenge-running" in body_head):
+                return "inconclusive", " → ".join(chain) + "（Cloudflare 质询）"
+            return "invalid", " → ".join(chain)
+        return "inconclusive", " → ".join(chain) + "（跳转次数过多）"
+    except Exception as e:
+        return "inconclusive", f"请求异常: {e}"
+
+
+def _select_working_cookie_subset(cookies):
+    """逐个测试 Cookie 组合，找出服务端接受的子集。
+    返回 list：可用的 Cookie 子集；[]：全部无效；None：无法判断（被 CF 质询/网络异常）。"""
+    subsets = [cookies]
+    if len(cookies) > 1:
+        subsets.extend([[c] for c in cookies])
+    all_inconclusive = True
+    for subset in subsets:
+        label = "+".join(str(c.get("name")) for c in subset)
+        result, detail = _http_probe_dashboard(subset)
+        icon = {"ok": "✅", "invalid": "❌", "loop": "🔁"}.get(result, "⚠️")
+        print(f"  {icon} Cookie 探测 [{label}]: {result} | {detail}")
+        if result == "ok":
+            return subset
+        if result != "inconclusive":
+            all_inconclusive = False
+    return None if all_inconclusive else []
+
+
 def _page_problem(sb) -> str:
     """返回当前页面的异常状态（Chrome 错误页 / Cloudflare 挑战页），正常页面返回空串。"""
+    try:
+        cur_url = sb.get_current_url() or ""
+    except Exception:
+        cur_url = ""
     try:
         title = (sb.get_title() or "").strip()
     except Exception:
         title = ""
-    low_title = title.lower()
-    if low_title in ("dashboard.katabump.com", "katabump.com") \
-            or "isn't working" in low_title or "isn\u2019t working" in low_title:
-        return f"Chrome 错误页（标题: {title or '空'}）"
-    if any(k in low_title for k in ("just a moment", "attention required", "checking your browser")):
-        return f"Cloudflare 挑战页（标题: {title}）"
     try:
-        src = (sb.get_page_source() or "").lower()
+        src = sb.get_page_source() or ""
     except Exception:
         src = ""
-    if src:
+    low_title = title.lower()
+    low_src = src.lower()
+    err_code = ""
+    m = re.search(r"ERR_[A-Z0-9_]+", src)
+    if m:
+        err_code = m.group(0)
+    if low_title in ("dashboard.katabump.com", "katabump.com") \
+            or "isn't working" in low_title or "isn\u2019t working" in low_title:
+        extra = f" / {err_code}" if err_code else ""
+        return f"Chrome 错误页（标题: {title or '空'}{extra}）"
+    if any(k in low_title for k in ("just a moment", "attention required", "checking your browser")):
+        return f"Cloudflare 挑战页（标题: {title}）"
+    if cur_url.startswith("chrome-error://") or "main-frame-error" in low_src:
+        return f"Chrome 错误页（{err_code or '未知错误'}）"
+    if low_src:
         for code in ("err_too_many_redirects", "err_connection", "err_name_not_resolved",
                      "err_timed_out", "err_cert", "err_ssl", "err_empty_response"):
-            if code in src:
+            if code in low_src:
                 return f"Chrome 错误页（{code.upper()}）"
-        if "main-frame-error" in src:
-            return "Chrome 错误页（main-frame-error）"
-        if "challenge-running" in src or "cf-challenge" in src:
+        if "challenge-running" in low_src or "cf-challenge" in low_src:
             return "Cloudflare 挑战页"
     return ""
 
 
 def _dashboard_state(sb):
     """返回 (是否已真正进入 dashboard, 异常原因)。
-    URL 是 /dashboard 但页面其实是 Chrome 错误页 / CF 挑战页时不算成功。"""
+    先检查页面本身：Chrome 错误页（URL 会变成 chrome-error://）或 CF 挑战页一律不算成功；
+    URL 虽是 /dashboard 但标题为空（还在加载）也不算完成。"""
+    problem = _page_problem(sb)
+    if problem:
+        return False, problem
     try:
         cur_url = sb.get_current_url().split('?')[0].lower()
     except Exception:
         return False, "无法读取当前 URL"
     if not cur_url.startswith(f"{BASE_URL}/dashboard"):
         return False, ""
-    problem = _page_problem(sb)
-    if problem:
-        return False, problem
+    try:
+        title = (sb.get_title() or "").strip()
+    except Exception:
+        title = ""
+    if not title:
+        return False, ""
     return True, ""
 
 
@@ -602,8 +702,25 @@ def _try_cookie_login(sb) -> bool:
         return False
     names = ", ".join(str(c.get("name", "?")) for c in cookies)
     print(f"🍪 检测到 KATABUMP_COOKIES（{len(cookies)} 个）: {names}")
-    # 先打开一次登录页：一方面过 Cloudflare 的页面级校验，另一方面读取站点自己下发的 Cookie
-    # 属性（domain/path），后面按同样的 domain 覆盖注入，避免出现同名重复 Cookie
+
+    # 1) 先用纯 HTTP 请求探测：服务端是否接受这组 Cookie，以及是否某个 Cookie 单独就会造成失败/循环
+    print("🔎 先用 HTTP 请求校验 Cookie（观察 /dashboard 跳转链，不经过浏览器）...")
+    working = _select_working_cookie_subset(cookies)
+    if working == []:
+        print("  ❌ 这些 Cookie 均无法通过服务端校验（已过期/被登出/或互相冲突）")
+        print("     提示：请在浏览器重新登录 dashboard.katabump.com 后重新导出 KATABUMP_COOKIES；本次直接回退账号密码登录。")
+        return False
+    if working:
+        if len(working) != len(cookies):
+            kept = ", ".join(str(c.get("name")) for c in working)
+            print(f"  ✅ 服务端只接受子集 [{kept}]，后续只注入这些 Cookie")
+        else:
+            print("  ✅ Cookie 校验通过（服务端返回 dashboard 页面）")
+        cookies = working
+    else:
+        print("  ℹ️ HTTP 探测无法判断（被 Cloudflare 质询/网络异常），继续用浏览器尝试")
+
+    # 2) 打开一次登录页：过 Cloudflare 页面级校验并读取站点自己的 Cookie
     try:
         sb.uc_open_with_reconnect(BASE_URL + "/auth/login", reconnect_time=8)
         time.sleep(2)
@@ -624,6 +741,12 @@ def _try_cookie_login(sb) -> bool:
     if skipped:
         msg += f"（跳过 {skipped} 个 Cloudflare/无关 Cookie）"
     print(msg + "，访问 dashboard...")
+    try:
+        got = {c.get("name"): c.get("domain") for c in sb.driver.get_cookies() or []}
+        brief = ", ".join(f"{c['name']}@{got.get(c['name'], '?')}" for c in cookies)
+        print(f"  🍪 注入后浏览器内 Cookie: {brief}")
+    except Exception:
+        pass
     if _open_dashboard_until_ready(sb, reconnect=False):
         print(f"✅ Cookie 登录成功！(URL: {sb.get_current_url()}, Title: {sb.get_title() or ''})")
         return True
@@ -653,35 +776,64 @@ def _try_cookie_login(sb) -> bool:
     return False
 
 
-def login(sb, email, password) -> bool:
-    if KATABUMP_COOKIES_RAW.strip():
-        if _try_cookie_login(sb):
-            return True
-        print("⚠️ Cookie 方式未成功，回退到账号密码登录流程...")
-    print(f"🌐 打开登录页面: {BASE_URL}/auth/login")
-    sb.uc_open_with_reconnect(BASE_URL + "/auth/login", reconnect_time=8)
-    time.sleep(6)
-    print("⏳ 等待 Cloudflare 验证通过...")
-    cf_passed = False
-    for i in range(30):
-        page_src = sb.get_page_source() or ""
-        if 'input[name="email"]' in page_src.lower() or 'name="email"' in page_src.lower():
-            cf_passed = True
-            print(f"✅ Cloudflare 验证已通过（{i+1}s）")
-            break
-        time.sleep(1)
-    if not cf_passed:
-        print("⚠️ Cloudflare 验证可能未通过，继续尝试...")
+def _load_cookie_cache() -> str:
+    """读取上次账密登录成功后保存的 Cookie 缓存（仅单账号模式启用）。"""
+    if len(ACCOUNTS) != 1:
+        return ""
+    try:
+        if os.path.exists(COOKIE_CACHE_FILE):
+            raw = open(COOKIE_CACHE_FILE, "r", encoding="utf-8").read().strip()
+            if raw:
+                names = ", ".join(c["name"] for c in _parse_cookies(raw))
+                print(f"🍪 未配置 KATABUMP_COOKIES，使用上次登录自动保存的 Cookie 缓存（{names}）")
+                return raw
+    except Exception as e:
+        print(f"⚠️ 读取 Cookie 缓存失败: {e}")
+    return ""
+
+
+def _save_cookie_cache(sb) -> str:
+    """账密登录成功后，把会话 Cookie 保存到缓存文件，供下一次运行免登录复用。
+    仅保存 katabump_s / kata_t / remember_web_*，不打印 Cookie 值。"""
+    if len(ACCOUNTS) != 1:
+        return ""
+    try:
+        _ensure_connected(sb)
+        cookies = sb.driver.get_cookies() or []
+    except Exception as e:
+        print(f"  ⚠️ 登录后读取浏览器 Cookie 失败: {e}")
+        return ""
+    keep = []
+    for c in cookies:
+        n = str(c.get("name") or "")
+        if n in SESSION_COOKIE_NAMES or n.startswith("remember_web"):
+            keep.append({"name": n, "value": str(c.get("value", ""))})
+    if not any(c["name"] == "katabump_s" for c in keep):
+        print("  ⚠️ 登录成功但浏览器里没有 katabump_s，跳过保存 Cookie 缓存")
+        return ""
+    raw = "; ".join(f"{c['name']}={c['value']}" for c in keep)
+    try:
+        os.makedirs(COOKIE_CACHE_DIR, exist_ok=True)
+        with open(COOKIE_CACHE_FILE, "w", encoding="utf-8", newline="\n") as f:
+            f.write(raw + "\n")
+        try:
+            os.chmod(COOKIE_CACHE_FILE, 0o600)
+        except Exception:
+            pass
+        print(f"  💾 已保存登录 Cookie（{', '.join(c['name'] for c in keep)}）到 {COOKIE_CACHE_FILE}，下次运行将自动复用")
+    except Exception as e:
+        print(f"  ⚠️ 保存 Cookie 缓存失败: {e}")
+    return raw
+
+
+def _fill_login_form(sb, email, password) -> bool:
+    """在已打开的登录页上填写邮箱/密码并勾选 Remember me；表单不存在返回 False。"""
     try:
         sb.wait_for_element('input[name="email"]', timeout=15)
     except Exception:
         try:
             sb.wait_for_element('input[name="Email"]', timeout=5)
         except Exception:
-            print("❌ 页面未加载出登录表单")
-            print(f"  当前 URL: {sb.get_current_url()}")
-            print(f"  当前标题: {sb.get_title() or ''}")
-            _save_debug(sb, "login_load_fail")
             return False
     print("🍪 关闭可能的 Cookie 弹窗...")
     try:
@@ -697,7 +849,21 @@ def login(sb, email, password) -> bool:
     time.sleep(0.3)
     print("🔑 填写密码...")
     js_fill_input(sb, 'input[name="password"]', password)
-    time.sleep(1)
+    time.sleep(0.3)
+    try:
+        sb.execute_script(
+            "var c=document.querySelector('input[name=\"remember\"]');"
+            "if(c && !c.checked){c.click();}"
+        )
+        print("☑️ 已勾选 Remember me（便于保存长期登录 Cookie 复用）")
+    except Exception:
+        pass
+    time.sleep(0.7)
+    return True
+
+
+def _pass_turnstile_on_login(sb) -> bool:
+    """检测并处理登录页上的 Turnstile；页面上没有 Turnstile 也视为通过。"""
     print("⏳ 等待 Turnstile 验证框出现...")
     ts_found = False
     for i in range(10):
@@ -706,13 +872,61 @@ def login(sb, email, password) -> bool:
             print(f"✅ 检测到 Turnstile（{i+1}s）")
             break
         time.sleep(1)
-    if ts_found:
-        if not handle_turnstile(sb):
+    if not ts_found:
+        print("ℹ️ 未检测到 Turnstile")
+        return True
+    return handle_turnstile(sb)
+
+
+def login(sb, email, password) -> bool:
+    global KATABUMP_COOKIES_RAW
+    if KATABUMP_COOKIES_RAW.strip():
+        if _try_cookie_login(sb):
+            return True
+        cached = _load_cookie_cache()
+        if cached and cached.strip() != KATABUMP_COOKIES_RAW.strip():
+            print("🍪 环境变量里的 Cookie 未通过，改用上次登录自动保存的 Cookie 缓存重试...")
+            KATABUMP_COOKIES_RAW = cached
+            if _try_cookie_login(sb):
+                return True
+        print("⚠️ Cookie 方式未成功，回退到账号密码登录流程...")
+    print(f"🌐 打开登录页面: {BASE_URL}/auth/login")
+    sb.uc_open_with_reconnect(BASE_URL + "/auth/login", reconnect_time=8)
+    time.sleep(6)
+    print("⏳ 等待 Cloudflare 验证通过...")
+    cf_passed = False
+    for i in range(30):
+        page_src = sb.get_page_source() or ""
+        if 'input[name="email"]' in page_src.lower() or 'name="email"' in page_src.lower():
+            cf_passed = True
+            print(f"✅ Cloudflare 验证已通过（{i+1}s）")
+            break
+        time.sleep(1)
+    if not cf_passed:
+        print("⚠️ Cloudflare 验证可能未通过，继续尝试...")
+    if not _fill_login_form(sb, email, password):
+        print("❌ 页面未加载出登录表单")
+        print(f"  当前 URL: {sb.get_current_url()}")
+        print(f"  当前标题: {sb.get_title() or ''}")
+        _save_debug(sb, "login_load_fail")
+        return False
+    if not _pass_turnstile_on_login(sb):
+        print("🔄 Turnstile 未通过，刷新登录页重新加载组件后重试一次...")
+        _save_debug(sb, "login_turnstile_fail_1st")
+        _ensure_connected(sb)
+        try:
+            sb.open(BASE_URL + "/auth/login")
+        except Exception as e:
+            print(f"  ⚠️ 刷新登录页异常: {e}")
+        time.sleep(5)
+        if not _fill_login_form(sb, email, password):
+            print("❌ 刷新后页面仍未加载出登录表单")
+            _save_debug(sb, "login_load_fail_2nd")
+            return False
+        if not _pass_turnstile_on_login(sb):
             print("❌ 登录界面的 Turnstile 验证失败")
             _save_debug(sb, "login_turnstile_fail")
             return False
-    else:
-        print("ℹ️ 未检测到 Turnstile")
     print("🖱️ 敲击回车提交表单...")
     sb.press_keys('input[name="password"]', '\n')
     print("⏳ 等待登录跳转...")
@@ -722,6 +936,9 @@ def login(sb, email, password) -> bool:
             break
     if _is_dashboard_page(sb):
         print(f"✅ 登录成功！(URL: {sb.get_current_url()}, Title: {sb.get_title() or ''})")
+        saved = _save_cookie_cache(sb)
+        if saved:
+            KATABUMP_COOKIES_RAW = saved
         return True
     print(f"❌ 登录失败，页面未跳转到账户页。(URL: {sb.get_current_url()}, Title: {sb.get_title() or ''})")
     _save_debug(sb, "login_failed")
@@ -923,6 +1140,11 @@ def main():
     if not ACCOUNTS:
         print("❌ 没有可用的账号，退出。")
         raise SystemExit(1)
+    global KATABUMP_COOKIES_RAW
+    if not (os.environ.get("KATABUMP_COOKIES") or "").strip():
+        cached_cookie = _load_cookie_cache()
+        if cached_cookie:
+            KATABUMP_COOKIES_RAW = cached_cookie
     IS_PROXY = os.environ.get("IS_PROXY", "false").lower() == "true"
     proxy_str = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:8080"
     sb_kwargs = {"uc": True, "headless": False}

@@ -69,6 +69,14 @@ jobs:
             grep -iE "urltest|selected|node-" singbox.log | tail -5 || true
           fi
 
+      - name: Restore session cookie cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .session_cache
+          key: katabump-cookie-${{ github.run_id }}
+          restore-keys: |
+            katabump-cookie-
+
       - name: Run Renew Script
         env:
           USERS_JSON: ${{ secrets.USERS_JSON }}
@@ -81,6 +89,13 @@ jobs:
           KATABUMP_COOKIES: ${{ secrets.KATABUMP_COOKIES }}
           NODE_ATTEMPTS: ${{ vars.NODE_ATTEMPTS || secrets.NODE_ATTEMPTS }}
         run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python3 main.py
+
+      - name: Save session cookie cache
+        if: always() && hashFiles('.session_cache/katabump_cookies.txt') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .session_cache
+          key: katabump-cookie-${{ github.run_id }}
 
       - name: Upload Artifacts
         if: always()
