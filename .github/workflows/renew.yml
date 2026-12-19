@@ -109,7 +109,9 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
           KATABUMP_COOKIES: ${{ secrets.KATABUMP_COOKIES }}
           NODE_ATTEMPTS: ${{ vars.NODE_ATTEMPTS || secrets.NODE_ATTEMPTS }}
-        run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python3 main.py
+        run: |
+          set -o pipefail
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python3 main.py 2>&1 | tee renew.log
 
       - name: Save session cookie cache
         if: always() && hashFiles('.session_cache/katabump_cookies.txt') != ''
@@ -128,4 +130,5 @@ jobs:
             *.html
             screenshots/
             singbox.log
+            renew.log
           if-no-files-found: ignore

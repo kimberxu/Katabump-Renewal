@@ -85,31 +85,33 @@ def send_tg_message(status_icon, status_text, time_left=""):
     except Exception as e:
         print(f"⚠️ Telegram 通知发送异常: {e}")
 
-_EXISTS_JS = """
-(function(){
-    return document.querySelector('input[name="cf-turnstile-response"]') !== null;
-})()
-"""
+# 注意：这些 JS 都是单行、以 "return " 开头。
+# - 走原生 WebDriver driver.execute_script 时，脚本被包成函数体，必须有 return 才返回值；
+# - SeleniumBase 的 CDP 模式 cdp.evaluate 会去掉行首 "return "，单行表达式同样成立。
+_EXISTS_JS = (
+    'return (function(){'
+    'var i = document.querySelector(\'input[name="cf-turnstile-response"]\');'
+    'return i !== null;'
+    '})();'
+)
 
-_SOLVED_JS = """
-(function(){
-    var i = document.querySelector('input[name="cf-turnstile-response"]');
-    return !!(i && i.value && i.value.length > 20);
-})()
-"""
+_SOLVED_JS = (
+    'return (function(){'
+    'var i = document.querySelector(\'input[name="cf-turnstile-response"]\');'
+    'return !!(i && i.value && i.value.length > 20);'
+    '})();'
+)
 
-_WININFO_JS = """
-(function(){
-    return {
-        sx: window.screenX || 0,
-        sy: window.screenY || 0,
-        ow: window.outerWidth || 0,
-        oh: window.outerHeight || 800,
-        iw: window.innerWidth || 0,
-        ih: window.innerHeight || 768
-    };
-})()
-"""
+_WININFO_JS = (
+    'return (function(){'
+    'return {'
+    'sx: window.screenX || 0, sy: window.screenY || 0,'
+    'ow: window.outerWidth || 0, oh: window.outerHeight || 800,'
+    'iw: window.innerWidth || 0, ih: window.innerHeight || 768,'
+    'scrollX: window.scrollX || 0, scrollY: window.scrollY || 0'
+    '};'
+    '})();'
+)
 
 def js_fill_input(sb, selector: str, text: str):
     safe_text = text.replace('\\', '\\\\').replace('"', '\\"')
@@ -356,8 +358,10 @@ def _cdp_turnstile_iframe_box(sb):
     return {"x": left, "y": top, "w": right - left, "h": bottom - top, "src": found["src"]}
 
 
-def _turnstile_click_point(sb, box):
-    """把 iframe 视口坐标换算成屏幕坐标；点击位置对准 Turnstile 左上角的复选框。"""
+def _turnstile_click_points(sb, box):
+    """计算 Turnstile 复选框的点击位置（iframe 左侧 ~30px、垂直居中）：
+    viewport 坐标（供 CDP Input.dispatchMouseEvent 使用，扣除页面滚动）
+    与屏幕坐标（pyautogui 兜底，加上窗口/工具栏偏移）。"""
     try:
         wi = sb.execute_script(_WININFO_JS) or {}
     except Exception as e:
@@ -365,10 +369,38 @@ def _turnstile_click_point(sb, box):
         return None
     if not isinstance(wi, dict):
         return None
+    offset_y = min(32.0, max(16.0, box["h"] / 2.0))
+    scroll_x = float(wi.get("scrollX") or 0)
+    scroll_y = float(wi.get("scrollY") or 0)
+    vx = box["x"] + 30 - scroll_x
+    vy = box["y"] + offset_y - scroll_y
     content_left = wi.get("sx", 0) + max(0, wi.get("ow", 0) - wi.get("iw", 0)) / 2.0
     content_top = wi.get("sy", 0) + (wi.get("oh", 800) - wi.get("ih", 768))
-    offset_y = min(32.0, max(16.0, box["h"] / 2.0))
-    return (content_left + box["x"] + 30, content_top + box["y"] + offset_y)
+    return {"viewport": (vx, vy), "screen": (content_left + vx, content_top + vy)}
+
+
+def _cdp_mouse_click(sb, x: float, y: float) -> bool:
+    """用 CDP Input.dispatchMouseEvent 在页面视口坐标 (x, y) 处模拟真实鼠标点击，
+    不依赖窗口位置/焦点，也不需要停掉 chromedriver。"""
+    try:
+        sb.driver.execute_cdp_cmd(
+            "Input.dispatchMouseEvent",
+            {"type": "mouseMoved", "x": x, "y": y},
+        )
+        time.sleep(0.05)
+        sb.driver.execute_cdp_cmd(
+            "Input.dispatchMouseEvent",
+            {"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1},
+        )
+        time.sleep(0.08)
+        sb.driver.execute_cdp_cmd(
+            "Input.dispatchMouseEvent",
+            {"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1},
+        )
+        return True
+    except Exception as e:
+        print(f"  ⚠️ CDP 鼠标点击异常: {e}")
+        return False
 
 
 def _gui_click_disconnected(sb, x: float, y: float):
@@ -388,8 +420,8 @@ def _gui_click_disconnected(sb, x: float, y: float):
 
 def handle_turnstile(sb) -> bool:
     print("🔍 处理 Cloudflare Turnstile 验证...")
-    # 1) 静默等待：该 widget 多为非交互形态，Cloudflare 校验通过后会自动写入 token
-    if _wait_turnstile_solved(sb, 15, "静默通过"):
+    # 1) 静默等待：部分 IP/环境下 widget 会自动通过并直接写入 token
+    if _wait_turnstile_solved(sb, 8, "静默通过"):
         return True
 
     # 记录尚未操作前的组件状态，便于区分"加载即失败"还是"操作后失败"
@@ -406,30 +438,35 @@ def handle_turnstile(sb) -> bool:
     else:
         print("  ⚠️ CDP 未定位到 Turnstile iframe（可能未渲染或被拦截）")
 
-    # 2) SeleniumBase 键盘方案：Tab 聚焦 + 空格（适配 iframe 在 closed shadow root 内的情况）
+    # 2) 先点复选框：CDP 鼠标事件直接点在 iframe 内复选框的视口坐标上，
+    #    不受 Xvfb 下窗口装饰/焦点/屏幕偏移影响；失败才回退 pyautogui 屏幕点击
+    for attempt in range(1, 3):
+        box = _cdp_turnstile_iframe_box(sb) or box
+        if not box:
+            print("  ⚠️ [CLICK] 没有 iframe 坐标，跳过点击")
+            break
+        pts = _turnstile_click_points(sb, box)
+        if not pts:
+            print("  ⚠️ [CLICK] 无法换算点击坐标，跳过点击")
+            break
+        vx, vy = pts["viewport"]
+        print(f"🖱️ [CDP] 第 {attempt}/2 次点击 Turnstile 复选框 (viewport {vx:.0f}, {vy:.0f})")
+        if not _cdp_mouse_click(sb, vx, vy):
+            sx_, sy_ = pts["screen"]
+            print(f"  ↩️ CDP 点击失败，回退屏幕点击 ({sx_:.0f}, {sy_:.0f})")
+            _gui_click_disconnected(sb, sx_, sy_)
+        if _wait_turnstile_solved(sb, 8, f"CDP 点击 第 {attempt} 次"):
+            return True
+
+    # 3) SeleniumBase 键盘方案：Tab 聚焦 + 空格（适配 iframe 在 closed shadow root 内的情况）
     print("⌨️  [KB] 调用 uc_gui_handle_cf（Tab 聚焦 + 空格）...")
     try:
         sb.uc_gui_handle_cf()
     except Exception as e:
         print(f"  ⚠️ [KB] 调用异常: {e}")
     _ensure_connected(sb)
-    if _wait_turnstile_solved(sb, 6, "KB 键盘方案"):
+    if _wait_turnstile_solved(sb, 8, "KB 键盘方案"):
         return True
-
-    # 3) CDP 坐标点击：点 hidden iframe 内复选框所在位置
-    for attempt in range(1, 3):
-        box = _cdp_turnstile_iframe_box(sb) or box
-        if not box:
-            print("  ⚠️ [CLICK] 没有 iframe 坐标，跳过点击")
-            break
-        point = _turnstile_click_point(sb, box)
-        if not point:
-            print("  ⚠️ [CLICK] 无法换算屏幕坐标，跳过点击")
-            break
-        print(f"🖱️ [CLICK] 第 {attempt}/2 次点击 Turnstile 复选框，屏幕坐标 ({point[0]:.0f}, {point[1]:.0f})")
-        _gui_click_disconnected(sb, point[0], point[1])
-        if _wait_turnstile_solved(sb, 6, f"CDP 坐标点击 第 {attempt} 次"):
-            return True
 
     # 4) 兜底：SeleniumBase 自己的盲点方案
     print("🖱️ [SB-BLIND] 调用 uc_gui_click_cf(frame='iframe', retry=True, blind=True)...")
@@ -441,13 +478,20 @@ def handle_turnstile(sb) -> bool:
     if _wait_turnstile_solved(sb, 8, "SB 盲点"):
         return True
 
+    # 5) 收尾等待：验证请求经代理可能较慢，之前出现过刚判失败、截图时已显示 Success 的情况，
+    #    所以给一个较长的最终窗口，期间持续检查 token
+    print("⏳ 收尾等待 Turnstile 完成（最多 25 秒，每 0.5 秒检查一次 token）...")
+    if _wait_turnstile_solved(sb, 25, "收尾等待"):
+        return True
+
     # 悬停在组件上，让 Turnstile 的错误提示（错误码 / Ray ID）显示出来，供随后的失败截图识别
     try:
         hover_box = _cdp_turnstile_iframe_box(sb) or box
-        hover_pt = _turnstile_click_point(sb, hover_box) if hover_box else None
-        if hover_pt:
+        hover_pts = _turnstile_click_points(sb, hover_box) if hover_box else None
+        if hover_pts:
             import pyautogui
-            pyautogui.moveTo(hover_pt[0] + 60, hover_pt[1] - 8, 0.2)
+            hx, hy = hover_pts["screen"]
+            pyautogui.moveTo(hx + 60, hy - 8, 0.2)
             time.sleep(1.5)
             print("  🖱️ 已悬停 Turnstile 组件以显示错误码")
     except Exception as e:
@@ -938,11 +982,13 @@ def login(sb, email, password) -> bool:
     print("🖱️ 敲击回车提交表单...")
     sb.press_keys('input[name="password"]', '\n')
     print("⏳ 等待登录跳转...")
-    for _ in range(12):
+    logged_in = False
+    for _ in range(20):
         time.sleep(1)
         if _is_dashboard_page(sb):
+            logged_in = True
             break
-    if _is_dashboard_page(sb):
+    if logged_in or _is_dashboard_page(sb):
         print(f"✅ 登录成功！(URL: {sb.get_current_url()}, Title: {sb.get_title() or ''})")
         saved = _save_cookie_cache(sb)
         if saved:
@@ -1194,7 +1240,10 @@ def main():
                 new_ip = _probe_exit_ip()
                 if new_ip:
                     print(f"  🌐 切换后出口IP: {new_ip}")
-                if prev_ip and new_ip and new_ip == prev_ip:
+                else:
+                    print("  ⚠️ 切换节点后无法连通（出口 IP 探测失败），跳过本次尝试")
+                    continue
+                if prev_ip and new_ip == prev_ip:
                     print(f"  ⚠️ 切换节点后出口 IP 未变化（仍为 {new_ip}），跳过剩余重试")
                     break
             if _run_account(sb_kwargs, email, pwd):

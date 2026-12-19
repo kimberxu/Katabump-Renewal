@@ -102,6 +102,7 @@
 
 - `screenshots/` 与 `*.png`：页面截图（失败时另存同名 `.html` 页面源码）
 - `singbox.log`：代理日志（启用代理时）
+- `renew.log`：主程序完整运行日志（含 Cookie 探测/节点切换/Turnstile 处理过程）
 - 注意：`config.json`（含节点凭据）和 `.session_cache/`（含登录 Cookie）均不会上传到 Artifact
 
 ---
