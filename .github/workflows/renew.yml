@@ -25,8 +25,11 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y xvfb x11-utils xdotool scrot fonts-noto-cjk
-          pip install seleniumbase requests
+          pip install seleniumbase==4.60.3 requests
           seleniumbase install chromedriver
+          echo "--- debug versions ---"
+          (google-chrome --version || google-chrome-stable --version || true)
+          python -c "import seleniumbase, selenium; print('seleniumbase', seleniumbase.__version__, '| selenium', selenium.__version__)" || true
 
       - name: Start Proxy (sing-box)
         env:
@@ -84,6 +87,7 @@ jobs:
           name: renew-artifacts
           path: |
             *.png
+            *.html
             screenshots/
             singbox.log
             config.json

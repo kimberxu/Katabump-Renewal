@@ -73,30 +73,6 @@ def send_tg_message(status_icon, status_text, time_left=""):
     except Exception as e:
         print(f"⚠️ Telegram 通知发送异常: {e}")
 
-_EXPAND_JS = """
-(function() {
-    var ts = document.querySelector('input[name="cf-turnstile-response"]');
-    if (!ts) return 'no-turnstile';
-    var el = ts;
-    for (var i = 0; i < 20; i++) {
-        el = el.parentElement;
-        if (!el) break;
-        var s = window.getComputedStyle(el);
-        if (s.overflow === 'hidden' || s.overflowX === 'hidden' || s.overflowY === 'hidden')
-            el.style.overflow = 'visible';
-        el.style.minWidth = 'max-content';
-    }
-    document.querySelectorAll('iframe').forEach(function(f){
-        if (f.src && f.src.includes('challenges.cloudflare.com')) {
-            f.style.width = '300px'; f.style.height = '65px';
-            f.style.minWidth = '300px';
-            f.style.visibility = 'visible'; f.style.opacity = '1';
-        }
-    });
-    return 'done';
-})()
-"""
-
 _EXISTS_JS = """
 (function(){
     return document.querySelector('input[name="cf-turnstile-response"]') !== null;
@@ -115,54 +91,11 @@ _WININFO_JS = """
     return {
         sx: window.screenX || 0,
         sy: window.screenY || 0,
-        oh: window.outerHeight,
-        ih: window.innerHeight
+        ow: window.outerWidth || 0,
+        oh: window.outerHeight || 800,
+        iw: window.innerWidth || 0,
+        ih: window.innerHeight || 768
     };
-})()
-"""
-
-_TURNSTILE_BBOX_JS = """
-(function(){
-    function expand(f){
-        f.style.width='300px'; f.style.height='80px';
-        f.style.minWidth='300px'; f.style.minHeight='80px';
-        f.style.visibility='visible'; f.style.opacity='1';
-        f.style.zIndex='9999';
-        var p=f.parentElement, guard=0;
-        while(p && guard<14){ p.style.overflow='visible'; p=p.parentElement; guard++; }
-        var r=f.getBoundingClientRect();
-        return { x: Math.round(r.left), y: Math.round(r.top),
-                 w: Math.round(r.width), h: Math.round(r.height) };
-    }
-    if (!window.frames) return null;
-    var frames = document.querySelectorAll('iframe');
-    for (var i=0;i<frames.length;i++){
-        var f=frames[i]; var src=f.src||'';
-        if (src.indexOf('challenges.cloudflare.com')>-1 || src.indexOf('/turnstile/')>-1){
-            var r=f.getBoundingClientRect();
-            if (r.width>0 && r.height>0) return expand(f);
-        }
-    }
-    var q = document.querySelector(
-        '[class*="cf-turnstile"] iframe, [id*="turnstile"] iframe, '+
-        '[class*="turnstile"] iframe, .cf-turnstile-wrapper iframe'
-    );
-    if (q) return expand(q);
-    return null;
-})()
-"""
-
-_IFRAME_MAP_JS = """
-(function(){
-    var out=[];
-    var frames=document.querySelectorAll('iframe');
-    for (var i=0;i<frames.length;i++){
-        var f=frames[i], r=f.getBoundingClientRect();
-        out.push({ src:(f.src||'').slice(0,80),
-                   x:Math.round(r.left), y:Math.round(r.top),
-                   w:Math.round(r.width), h:Math.round(r.height) });
-    }
-    return JSON.stringify(out);
 })()
 """
 
@@ -235,141 +168,196 @@ def _restart_proxy():
     except Exception:
         pass
 
-def _switch_to_turnstile_frame(sb):
+def _ensure_connected(sb) -> bool:
+    """SeleniumBase 的 UC 验证码辅助方法内部会 disconnect/reconnect chromedriver。
+    一旦它的 reconnect 失败被库自己吞掉，之后裸调 sb.driver.xxx 就会 Connection refused，
+    所以每次 GUI 辅助调用之后都统一检查并恢复驱动连接。"""
     try:
-        el = sb.driver.execute_script("""
-        (function(){
-            var frames = document.querySelectorAll('iframe');
-            for (var i = 0; i < frames.length; i++){
-                var f = frames[i], s = f.src || '';
-                if (s.indexOf('challenges.cloudflare.com') > -1 ||
-                    s.indexOf('turnstile') > -1) return f;
-            }
-            var q = document.querySelector(
-                '[class*="cf-turnstile"], [id*="turnstile"]');
-            if (q){ var qf = q.querySelector('iframe'); if (qf) return qf; }
-            return null;
-        })()
-        """)
-        if el is None:
-            return False
-        sb.driver.switch_to.frame(el)
-        return True
+        driver = sb.driver
+        if not hasattr(driver, "is_connected") or driver.is_connected():
+            return True
     except Exception:
-        return False
+        pass
+    for name in ("connect", "reconnect"):
+        try:
+            if name == "reconnect":
+                sb.driver.reconnect(0.5)
+            else:
+                sb.driver.connect()
+        except Exception as e:
+            print(f"  ⚠️ chromedriver {name}() 异常: {e}")
+        time.sleep(0.5)
+        try:
+            if sb.driver.is_connected():
+                print("  🔌 chromedriver 已恢复连接")
+                return True
+        except Exception:
+            pass
+    print("  ⚠️ chromedriver 处于断连状态且无法恢复")
+    return False
+
+
+def _wait_turnstile_solved(sb, timeout: float, label: str = "") -> bool:
+    """轮询 cf-turnstile-response，等待 Cloudflare 写入 token。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            if sb.execute_script(_SOLVED_JS):
+                if label:
+                    print(f"✅ Turnstile 通过（{label}）")
+                return True
+        except Exception as e:
+            print(f"  ⚠️ 读取 Turnstile token 异常: {e}")
+            _ensure_connected(sb)
+        time.sleep(0.5)
+    return False
+
+
+def _save_debug(sb, name: str):
+    """保存截图与页面源码，供 Actions Artifact 排查。"""
+    try:
+        sb.save_screenshot(f"{name}.png")
+        print(f"  📸 已保存截图: {name}.png")
+    except Exception as e:
+        print(f"  ⚠️ 保存截图失败: {e}")
+    try:
+        src = sb.get_page_source() or ""
+        with open(f"{name}.html", "w", encoding="utf-8") as f:
+            f.write(src)
+        print(f"  📄 已保存页面源码: {name}.html")
+    except Exception as e:
+        print(f"  ⚠️ 保存页面源码失败: {e}")
+
+
+def _cdp_turnstile_iframe_box(sb):
+    """用 CDP DOM.getDocument(pierce=True) 穿透 closed shadow root，定位真正的
+    Turnstile iframe（JS 的 document.querySelectorAll('iframe') 看不到它），
+    返回 iframe 在视口内的坐标 {x, y, w, h, src}（失败返回 None）。"""
+    try:
+        doc = sb.driver.execute_cdp_cmd("DOM.getDocument", {"depth": -1, "pierce": True})
+    except Exception as e:
+        print(f"  ⚠️ CDP DOM.getDocument 失败: {e}")
+        return None
+    found = {"node": None, "src": ""}
+
+    def walk(node):
+        if not node or found["node"] is not None:
+            return
+        if node.get("nodeName") == "IFRAME":
+            attrs = node.get("attributes") or []
+            amap = {attrs[i]: attrs[i + 1] for i in range(0, len(attrs) - 1, 2)}
+            src = amap.get("src", "")
+            if "challenges.cloudflare.com" in src or "/turnstile/" in src:
+                found["node"] = node
+                found["src"] = src
+                return
+        for child in node.get("children") or []:
+            walk(child)
+        for shadow_root in node.get("shadowRoots") or []:
+            walk(shadow_root)
+        if node.get("contentDocument"):
+            walk(node["contentDocument"])
+
+    try:
+        walk(doc.get("root"))
+    except Exception as e:
+        print(f"  ⚠️ 解析 CDP DOM 失败: {e}")
+        return None
+    node = found["node"]
+    if not node:
+        return None
+    try:
+        model = sb.driver.execute_cdp_cmd("DOM.getBoxModel", {"nodeId": node["nodeId"]})["model"]
+    except Exception as e:
+        print(f"  ⚠️ CDP DOM.getBoxModel 失败: {e}")
+        return None
+    quad = model.get("border") or model.get("content") or []
+    if len(quad) < 8:
+        return None
+    xs, ys = quad[0::2], quad[1::2]
+    left, top, right, bottom = min(xs), min(ys), max(xs), max(ys)
+    return {"x": left, "y": top, "w": right - left, "h": bottom - top, "src": found["src"]}
+
+
+def _turnstile_click_point(sb, box):
+    """把 iframe 视口坐标换算成屏幕坐标；点击位置对准 Turnstile 左上角的复选框。"""
+    try:
+        wi = sb.execute_script(_WININFO_JS) or {}
+    except Exception as e:
+        print(f"  ⚠️ 读取窗口信息失败: {e}")
+        return None
+    if not isinstance(wi, dict):
+        return None
+    content_left = wi.get("sx", 0) + max(0, wi.get("ow", 0) - wi.get("iw", 0)) / 2.0
+    content_top = wi.get("sy", 0) + (wi.get("oh", 800) - wi.get("ih", 768))
+    offset_y = min(32.0, max(16.0, box["h"] / 2.0))
+    return (content_left + box["x"] + 30, content_top + box["y"] + offset_y)
+
+
+def _gui_click_disconnected(sb, x: float, y: float):
+    """先停掉 chromedriver 再用真实鼠标点击（UC 模式的常规做法），点完恢复连接。"""
+    try:
+        sb.driver.disconnect()
+    except Exception as e:
+        print(f"  ⚠️ disconnect 失败: {e}")
+    try:
+        sb.uc_gui_click_x_y(x, y, timeframe=0.32)
+    except Exception as e:
+        print(f"  ⚠️ uc_gui_click_x_y 异常: {e}，回退 xdotool 点击")
+        _xdotool_click(int(x), int(y))
+    finally:
+        _ensure_connected(sb)
+
 
 def handle_turnstile(sb) -> bool:
     print("🔍 处理 Cloudflare Turnstile 验证...")
-    time.sleep(2)
-    if sb.execute_script(_SOLVED_JS):
-        print("✅ 已静默通过")
+    # 1) 静默等待：该 widget 多为非交互形态，Cloudflare 校验通过后会自动写入 token
+    if _wait_turnstile_solved(sb, 15, "静默通过"):
         return True
+
+    box = _cdp_turnstile_iframe_box(sb)
+    if box:
+        print(f"  📄 CDP 穿透 shadow DOM 找到 Turnstile iframe: "
+              f"x={box['x']:.0f} y={box['y']:.0f} w={box['w']:.0f} h={box['h']:.0f} src={box['src'][:80]}")
+    else:
+        print("  ⚠️ CDP 未定位到 Turnstile iframe（可能未渲染或被拦截）")
+
+    # 2) SeleniumBase 键盘方案：Tab 聚焦 + 空格（适配 iframe 在 closed shadow root 内的情况）
+    print("⌨️  [KB] 调用 uc_gui_handle_cf（Tab 聚焦 + 空格）...")
     try:
-        fm = sb.execute_script(_IFRAME_MAP_JS)
-        print(f"  📄 页面 iframe: {fm}")
-    except Exception:
-        pass
-    for _ in range(3):
-        try: sb.execute_script(_EXPAND_JS)
-        except Exception: pass
-        time.sleep(0.5)
-    for attempt in range(4):
-        if sb.execute_script(_SOLVED_JS):
-            print(f"✅ Turnstile 通过（A 第 {attempt + 1} 次）")
+        sb.uc_gui_handle_cf()
+    except Exception as e:
+        print(f"  ⚠️ [KB] 调用异常: {e}")
+    _ensure_connected(sb)
+    if _wait_turnstile_solved(sb, 6, "KB 键盘方案"):
+        return True
+
+    # 3) CDP 坐标点击：点 hidden iframe 内复选框所在位置
+    for attempt in range(1, 3):
+        box = _cdp_turnstile_iframe_box(sb) or box
+        if not box:
+            print("  ⚠️ [CLICK] 没有 iframe 坐标，跳过点击")
+            break
+        point = _turnstile_click_point(sb, box)
+        if not point:
+            print("  ⚠️ [CLICK] 无法换算屏幕坐标，跳过点击")
+            break
+        print(f"🖱️ [CLICK] 第 {attempt}/2 次点击 Turnstile 复选框，屏幕坐标 ({point[0]:.0f}, {point[1]:.0f})")
+        _gui_click_disconnected(sb, point[0], point[1])
+        if _wait_turnstile_solved(sb, 6, f"CDP 坐标点击 第 {attempt} 次"):
             return True
-        print(f"🖱️ [A] 第 {attempt + 1}/4 次调用 uc_gui_click_captcha...")
-        try:
-            if attempt < 2:
-                sb.uc_gui_click_captcha()
-            else:
-                sb.uc_gui_click_cf(frame="iframe", retry=True, blind=True)
-        except Exception as e:
-            print(f"⚠️ [A] 调用异常: {e}")
-        solved = False
-        for _ in range(8):
-            time.sleep(0.5)
-            if sb.execute_script(_SOLVED_JS):
-                solved = True
-                break
-        if solved:
-            print(f"✅ Turnstile 通过（A 第 {attempt + 1} 次）")
-            return True
-    for attempt in range(4):
-        if sb.execute_script(_SOLVED_JS):
-            print("✅ Turnstile 通过（B 前缀检查）")
-            return True
-        bbox = None
-        try:
-            bbox = sb.execute_script(_TURNSTILE_BBOX_JS)
-        except Exception:
-            bbox = None
-        if not bbox:
-            print("⚠️ [B] 未定位到 Turnstile iframe，稍等重试...")
-            time.sleep(2)
-            continue
-        try:
-            wi = sb.execute_script(_WININFO_JS)
-        except Exception:
-            wi = {"sx": 0, "sy": 0, "oh": 800, "ih": 768}
-        bar = wi.get("oh", 800) - wi.get("ih", 768)
-        cx = bbox["x"] + wi.get("sx", 0) + 30
-        cy = bbox["y"] + wi.get("sy", 0) + bar + max(28, int(bbox["h"]) // 2)
-        print(f"🖱️ [B] xdotool 点击复选框 ({cx}, {cy})  bbox={bbox}")
-        _xdotool_click(cx, cy)
-        solved = False
-        for _ in range(8):
-            time.sleep(0.5)
-            if sb.execute_script(_SOLVED_JS):
-                solved = True
-                break
-        if solved:
-            print(f"✅ Turnstile 通过（B 第 {attempt + 1} 次）")
-            return True
-        print(f"  ⚠️ [B] 第 {attempt + 1} 次未通过")
-    for attempt in range(3):
-        if sb.execute_script(_SOLVED_JS):
-            print("✅ Turnstile 通过（C 前缀检查）")
-            return True
-        print(f"🖱️ [C] 第 {attempt + 1}/3 切入 iframe 尝试...")
-        if not _switch_to_turnstile_frame(sb):
-            print("  ⚠️ [C] 未找到 Turnstile iframe")
-            sb.driver.switch_to.default_content()
-            time.sleep(2)
-            continue
-        try:
-            cb = sb.driver.execute_script("""
-            (function(){
-                var cands = document.querySelectorAll(
-                    '[role="checkbox"], input[type="checkbox"],'+
-                    '[class*="checkbox"], [class*="btn-check"]'
-                );
-                for (var i = 0; i < cands.length; i++){
-                    var e = cands[i]; var r = e.getBoundingClientRect();
-                    if (r.width > 0 && r.height > 0) return e;
-                }
-                return null;
-            })()
-            """)
-            if cb is not None:
-                sb.driver.execute_script("arguments[0].focus(); arguments[0].click();", cb)
-                print("    [C] 已 click 复选框元素")
-            else:
-                sb.driver.switch_to.active_element.send_keys(" ")
-                print("    [C] 未找到复选框元素，发送空格键")
-        except Exception as e:
-            print(f"    ⚠️ [C] 异常: {e}")
-        finally:
-            sb.driver.switch_to.default_content()
-        solved = False
-        for _ in range(6):
-            time.sleep(1)
-            if sb.execute_script(_SOLVED_JS):
-                solved = True
-                break
-        if solved:
-            print(f"✅ Turnstile 通过（C 第 {attempt + 1} 次）")
-            return True
-    print("  ❌ Turnstile A/B/C 策略均失败")
+
+    # 4) 兜底：SeleniumBase 自己的盲点方案
+    print("🖱️ [SB-BLIND] 调用 uc_gui_click_cf(frame='iframe', retry=True, blind=True)...")
+    try:
+        sb.uc_gui_click_cf(frame="iframe", retry=True, blind=True)
+    except Exception as e:
+        print(f"  ⚠️ [SB-BLIND] 调用异常: {e}")
+    _ensure_connected(sb)
+    if _wait_turnstile_solved(sb, 8, "SB 盲点"):
+        return True
+
+    print("  ❌ Turnstile 未通过：Cloudflare 未发放 token（当前出口 IP 可能被风控）")
     return False
 
 def login(sb, email, password) -> bool:
@@ -396,7 +384,7 @@ def login(sb, email, password) -> bool:
             print("❌ 页面未加载出登录表单")
             print(f"  当前 URL: {sb.get_current_url()}")
             print(f"  当前标题: {sb.get_title() or ''}")
-            sb.save_screenshot("login_load_fail.png")
+            _save_debug(sb, "login_load_fail")
             return False
     print("🍪 关闭可能的 Cookie 弹窗...")
     try:
@@ -424,7 +412,7 @@ def login(sb, email, password) -> bool:
     if ts_found:
         if not handle_turnstile(sb):
             print("❌ 登录界面的 Turnstile 验证失败")
-            sb.save_screenshot("login_turnstile_fail.png")
+            _save_debug(sb, "login_turnstile_fail")
             return False
     else:
         print("ℹ️ 未检测到 Turnstile")
@@ -443,7 +431,7 @@ def login(sb, email, password) -> bool:
         print(f"✅ 登录成功！(URL: {sb.get_current_url()}, Title: {page_title})")
         return True
     print(f"❌ 登录失败，页面未跳转到账户页。(URL: {sb.get_current_url()}, Title: {page_title})")
-    sb.save_screenshot("login_failed.png")
+    _save_debug(sb, "login_failed")
     return False
 
 def _read_alert(sb):
@@ -467,7 +455,7 @@ def _goto_server_detail(sb) -> bool:
         print(f"✅ 找到链接: {see_link.get_attribute('href')}")
     except Exception:
         print("❌ 未找到 /servers/edit?id= 链接")
-        sb.save_screenshot("servers_page_fail.png")
+        _save_debug(sb, "servers_page_fail")
         return False
     see_link.click()
     time.sleep(5)
@@ -597,15 +585,21 @@ def _run_account(sb_kwargs, email, pwd) -> bool:
                 print(f"📍  当前出口IP: {sb.get_text('body')}")
             except Exception:
                 pass
-            if login(sb, email, pwd):
-                renew_server(sb)
-                return True
-            else:
+            try:
+                if login(sb, email, pwd):
+                    renew_server(sb)
+                    return True
                 print("\n❌ 登录失败，终止该账号续期操作。")
                 send_tg_message("❌", "登录失败", "未知")
                 return False
+            except Exception as e:
+                print(f"\n❌ 账号 {email} 处理异常: {e}")
+                _ensure_connected(sb)
+                _save_debug(sb, "account_exception")
+                send_tg_message("❌", f"处理异常: {e}", "未知")
+                return False
     except Exception as e:
-        print(f"\n❌ 账号 {email} 处理异常: {e}")
+        print(f"\n❌ 账号 {email} 启动/退出异常: {e}")
         send_tg_message("❌", f"处理异常: {e}", "未知")
         return False
 
