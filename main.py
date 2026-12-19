@@ -20,6 +20,8 @@ KATABUMP_COOKIES_RAW = os.environ.get("KATABUMP_COOKIES") or ""
 # 已在 .gitignore 中忽略，不会上传到 artifact 或提交进仓库）
 COOKIE_CACHE_DIR  = ".session_cache"
 COOKIE_CACHE_FILE = os.path.join(COOKIE_CACHE_DIR, "katabump_cookies.txt")
+# 记住上次成功登录/续期用过的代理节点 tag，下次工作流健康检查优先选它（可过 Turnstile 的出口）
+PREFERRED_NODE_FILE = os.path.join(COOKIE_CACHE_DIR, "preferred_node.txt")
 SESSION_COOKIE_NAMES = ("katabump_s", "kata_t")
 BROWSER_UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
@@ -49,8 +51,16 @@ def load_accounts():
 ACCOUNTS = load_accounts()
 CURRENT_EMAIL = ""
 LAST_EXIT_IP = ""
+# 多节点模式且允许重试（>1 次尝试）时为 True：Turnstile 在坏 IP 上快速失败，交给主流程换节点
+_CAN_SWITCH_NODE = False
 
-def send_tg_message(status_icon, status_text, time_left=""):
+# 通知队列：多节点重试期间先暂存每次尝试产生的通知，只在账号最终结果确定后统一发送，
+# 避免“节点1 登录失败 + 节点3 续期成功”这种互相矛盾的两条推送。
+TG_DEFERRED = False
+TG_QUEUE = []
+
+
+def _send_tg_now(status_icon, status_text, time_left=""):
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
         print("ℹ️ 未配置 TG_BOT_TOKEN 或 TG_CHAT_ID，跳过 Telegram 推送。")
         return
@@ -84,6 +94,42 @@ def send_tg_message(status_icon, status_text, time_left=""):
             print(f"⚠️ Telegram 通知发送失败: {r.text}")
     except Exception as e:
         print(f"⚠️ Telegram 通知发送异常: {e}")
+
+
+def send_tg_message(status_icon, status_text, time_left=""):
+    if TG_DEFERRED:
+        TG_QUEUE.append((status_icon, status_text, time_left))
+        return
+    _send_tg_now(status_icon, status_text, time_left)
+
+
+def _flush_tg_queue():
+    """把暂存的通知真正发出去（仅用于账号最终成功时发送本次尝试对应的结果通知）。"""
+    global TG_DEFERRED
+    items = list(TG_QUEUE)
+    TG_QUEUE.clear()
+    old = TG_DEFERRED
+    TG_DEFERRED = False
+    try:
+        for icon, text, detail in items:
+            _send_tg_now(icon, text, detail)
+    finally:
+        TG_DEFERRED = old
+
+
+def _drain_tg_queue_summary():
+    """丢弃本次失败尝试暂存的通知，返回一句简短原因用于最终汇总推送。"""
+    parts = []
+    for _icon, text, detail in TG_QUEUE:
+        s = str(text or "").strip()
+        d = (detail or "").strip()
+        if d and d != "未知":
+            s = f"{s}（{d}）" if s else d
+        if s and s not in parts:
+            parts.append(s)
+    TG_QUEUE.clear()
+    return "；".join(parts)
+
 
 # 注意：这些 JS 都是单行、以 "return " 开头。
 # - 走原生 WebDriver driver.execute_script 时，脚本被包成函数体，必须有 return 才返回值；
@@ -186,6 +232,20 @@ def _current_proxy_node() -> str:
     if not cfg:
         return ""
     return str((cfg.get("route") or {}).get("final") or "")
+
+
+def _save_preferred_node(tag: str):
+    """记下本次成功登录/续期所用节点（tag），供下次运行的健康检查优先选择。
+    仅在多节点模式下由 main() 调用；写入 .session_cache/，随 actions/cache 跨运行保存。"""
+    if not tag:
+        return
+    try:
+        os.makedirs(COOKIE_CACHE_DIR, exist_ok=True)
+        with open(PREFERRED_NODE_FILE, "w", encoding="utf-8", newline="\n") as f:
+            f.write(tag + "\n")
+        print(f"  🎯 已记住可用节点 {tag}（下次运行优先使用）")
+    except Exception as e:
+        print(f"  ⚠️ 保存 preferred_node 失败: {e}")
 
 
 def _requests_proxies():
@@ -418,6 +478,31 @@ def _gui_click_disconnected(sb, x: float, y: float):
         _ensure_connected(sb)
 
 
+def _unique_png_name(base: str) -> str:
+    """多轮/多节点尝试时避免截图互相覆盖：turnstile_before_action.png -> _2.png ..."""
+    name = f"{base}.png"
+    i = 2
+    while os.path.exists(name):
+        name = f"{base}_{i}.png"
+        i += 1
+    return name
+
+
+def _hover_turnstile(sb, box=None):
+    """把鼠标移到 Turnstile 组件上，让错误提示/错误码显示出来，供随后的失败截图识别。"""
+    try:
+        hover_box = _cdp_turnstile_iframe_box(sb) or box
+        hover_pts = _turnstile_click_points(sb, hover_box) if hover_box else None
+        if hover_pts:
+            import pyautogui
+            hx, hy = hover_pts["screen"]
+            pyautogui.moveTo(hx + 60, hy - 8, 0.2)
+            time.sleep(1.5)
+            print("  🖱️ 已悬停 Turnstile 组件以显示错误码")
+    except Exception as e:
+        print(f"  ⚠️ 悬停 Turnstile 组件失败: {e}")
+
+
 def handle_turnstile(sb) -> bool:
     print("🔍 处理 Cloudflare Turnstile 验证...")
     # 1) 静默等待：部分 IP/环境下 widget 会自动通过并直接写入 token
@@ -426,8 +511,9 @@ def handle_turnstile(sb) -> bool:
 
     # 记录尚未操作前的组件状态，便于区分"加载即失败"还是"操作后失败"
     try:
-        sb.save_screenshot("turnstile_before_action.png")
-        print("  📸 已保存操作前的 Turnstile 状态截图: turnstile_before_action.png")
+        shot = _unique_png_name("turnstile_before_action")
+        sb.save_screenshot(shot)
+        print(f"  📸 已保存操作前的 Turnstile 状态截图: {shot}")
     except Exception as e:
         print(f"  ⚠️ 保存操作前截图失败: {e}")
 
@@ -440,6 +526,7 @@ def handle_turnstile(sb) -> bool:
 
     # 2) 先点复选框：CDP 鼠标事件直接点在 iframe 内复选框的视口坐标上，
     #    不受 Xvfb 下窗口装饰/焦点/屏幕偏移影响；失败才回退 pyautogui 屏幕点击
+    clicked = 0
     for attempt in range(1, 3):
         box = _cdp_turnstile_iframe_box(sb) or box
         if not box:
@@ -455,18 +542,29 @@ def handle_turnstile(sb) -> bool:
             sx_, sy_ = pts["screen"]
             print(f"  ↩️ CDP 点击失败，回退屏幕点击 ({sx_:.0f}, {sy_:.0f})")
             _gui_click_disconnected(sb, sx_, sy_)
-        if _wait_turnstile_solved(sb, 8, f"CDP 点击 第 {attempt} 次"):
+        clicked += 1
+        if _wait_turnstile_solved(sb, 8 if attempt == 1 else 10, f"CDP 点击 第 {attempt} 次"):
             return True
 
-    # 3) SeleniumBase 键盘方案：Tab 聚焦 + 空格（适配 iframe 在 closed shadow root 内的情况）
-    print("⌨️  [KB] 调用 uc_gui_handle_cf（Tab 聚焦 + 空格）...")
-    try:
-        sb.uc_gui_handle_cf()
-    except Exception as e:
-        print(f"  ⚠️ [KB] 调用异常: {e}")
-    _ensure_connected(sb)
-    if _wait_turnstile_solved(sb, 8, "KB 键盘方案"):
-        return True
+    # 3) SeleniumBase 键盘方案：Tab 聚焦 + 空格（适配 iframe 在 closed shadow root 内的情况）。
+    #    多节点模式下如果已经实际点过复选框仍无 token，就不再做键盘方案（见下方快速失败）。
+    if not clicked or not _CAN_SWITCH_NODE:
+        print("⌨️  [KB] 调用 uc_gui_handle_cf（Tab 聚焦 + 空格）...")
+        try:
+            sb.uc_gui_handle_cf()
+        except Exception as e:
+            print(f"  ⚠️ [KB] 调用异常: {e}")
+        _ensure_connected(sb)
+        if _wait_turnstile_solved(sb, 8, "KB 键盘方案"):
+            return True
+
+    # 多节点模式：同一出口 IP 上 CDP 点击两次（共约 18 秒）都拿不到 token，基本确定该 IP 被风控；
+    # KB / SB 盲点 / 25 秒收尾 / 刷新重试在这类 IP 上实测全部无效，直接交给主流程切换节点
+    if _CAN_SWITCH_NODE and clicked:
+        print("  ❌ Turnstile 未通过：CDP 点击复选框后仍无 token（当前出口 IP 可能被风控）")
+        print("  ↪️ 多节点模式：跳过剩余验证手段与刷新重试，交由主流程切换到下一个节点")
+        _hover_turnstile(sb, box)
+        return False
 
     # 4) 兜底：SeleniumBase 自己的盲点方案
     print("🖱️ [SB-BLIND] 调用 uc_gui_click_cf(frame='iframe', retry=True, blind=True)...")
@@ -478,25 +576,12 @@ def handle_turnstile(sb) -> bool:
     if _wait_turnstile_solved(sb, 8, "SB 盲点"):
         return True
 
-    # 5) 收尾等待：验证请求经代理可能较慢，之前出现过刚判失败、截图时已显示 Success 的情况，
-    #    所以给一个较长的最终窗口，期间持续检查 token
+    # 5) 收尾等待：验证请求经代理可能较慢（单节点模式 / 多节点但没点上复选框时才会走到这里）
     print("⏳ 收尾等待 Turnstile 完成（最多 25 秒，每 0.5 秒检查一次 token）...")
     if _wait_turnstile_solved(sb, 25, "收尾等待"):
         return True
 
-    # 悬停在组件上，让 Turnstile 的错误提示（错误码 / Ray ID）显示出来，供随后的失败截图识别
-    try:
-        hover_box = _cdp_turnstile_iframe_box(sb) or box
-        hover_pts = _turnstile_click_points(sb, hover_box) if hover_box else None
-        if hover_pts:
-            import pyautogui
-            hx, hy = hover_pts["screen"]
-            pyautogui.moveTo(hx + 60, hy - 8, 0.2)
-            time.sleep(1.5)
-            print("  🖱️ 已悬停 Turnstile 组件以显示错误码")
-    except Exception as e:
-        print(f"  ⚠️ 悬停 Turnstile 组件失败: {e}")
-
+    _hover_turnstile(sb, box)
     print("  ❌ Turnstile 未通过：Cloudflare 未发放 token（当前出口 IP 可能被风控）")
     return False
 
@@ -585,75 +670,113 @@ def _cookie_header(cookies) -> str:
     return "; ".join(f"{c['name']}={c['value']}" for c in cookies if c.get("name"))
 
 
+# 同一运行内相同 Cookie 串的探测结果缓存（多节点尝试时避免重复请求同一组 Cookie）
+_HTTP_PROBE_CACHE = {}
+
+
 def _http_probe_dashboard(cookies, max_hops=6):
     """不经过浏览器，直接用 HTTP 请求 /dashboard 并观察跳转链，判断这组 Cookie 是否被
-    服务端接受。返回 (结果, 说明)：
-      ok           服务端直接返回 dashboard 页面（Cookie 有效）
-      invalid      被重定向到 /auth/login（Cookie 失效 / 被登出 / 被服务端清除）
-      loop         跳转链出现循环（例如 /dashboard ↔ /auth/login）
-      inconclusive 被 Cloudflare 质询或网络异常，无法判断"""
+    服务端接受。用 requests.Session 保存跳转过程中服务端下发的 Set-Cookie（浏览器也是这么做的：
+    有些站点会“302 回同一 URL + 刷新 Cookie”，不带 Cookie Jar 的实现会把它误判成死循环）。
+    返回 (结果, 说明)：
+      ok           最终 200 且落在 dashboard 页面（Cookie 被接受）
+      invalid      最终被重定向到 /auth/login 的登录页（Cookie 无效 / 已过期）
+      loop         同一 URL 在 Cookie 未变化的情况下反复跳转（真正的循环）
+      inconclusive 被 Cloudflare 质询 / 网络异常 / 跳转次数过多"""
+    cache_key = _cookie_header(cookies)
+    if cache_key in _HTTP_PROBE_CACHE:
+        return _HTTP_PROBE_CACHE[cache_key]
+
     headers = {
         "User-Agent": BROWSER_UA,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
     }
-    cookie_header = _cookie_header(cookies)
-    if cookie_header:
-        headers["Cookie"] = cookie_header
+    session = requests.Session()
+    for c in cookies:
+        if c.get("name"):
+            session.cookies.set(str(c["name"]), str(c.get("value", "")),
+                                domain="dashboard.katabump.com", path="/")
+    proxies = _requests_proxies()
     url = BASE_URL + "/dashboard"
     chain = []
-    seen = set()
+    seen = {}
+    result = None
     try:
         for _ in range(max_hops):
+            sig = tuple(sorted((ck.name, ck.value) for ck in session.cookies))
             if url in seen:
-                chain.append("↻ " + url.replace(BASE_URL, ""))
-                return "loop", " → ".join(chain)
-            seen.add(url)
-            r = requests.get(url, headers=headers, proxies=_requests_proxies(),
-                             timeout=20, allow_redirects=False)
+                if seen[url] == sig:
+                    chain.append("↻ " + url.replace(BASE_URL, ""))
+                    result = ("loop", " → ".join(chain))
+                    break
+                # 同一 URL 但 Cookie 已被服务端刷新：继续跟跳（不算循环）
+            seen[url] = sig
+            r = session.get(url, headers=headers, proxies=proxies,
+                            timeout=20, allow_redirects=False)
             short = url.replace(BASE_URL, "") or "/"
+            set_names = sorted({ck.name for ck in (r.cookies or [])})
+            sc_note = f" [Set-Cookie: {', '.join(set_names)}]" if set_names else ""
             if r.status_code in (301, 302, 303, 307, 308):
                 loc = r.headers.get("Location", "") or ""
-                chain.append(f"{r.status_code} {short} → {loc.replace(BASE_URL, '') or '?'}")
+                chain.append(f"{r.status_code} {short} → {loc.replace(BASE_URL, '') or '?'}{sc_note}")
                 if not loc:
-                    return "inconclusive", " → ".join(chain)
+                    result = ("inconclusive", " → ".join(chain))
+                    break
                 url = urljoin(url, loc)
                 continue
-            chain.append(f"{r.status_code} {short}")
+            chain.append(f"{r.status_code} {short}{sc_note}")
             if r.status_code == 200:
                 if "/auth/login" in url:
-                    return "invalid", " → ".join(chain)
-                if url.startswith(BASE_URL + "/dashboard"):
-                    return "ok", " → ".join(chain)
-                return "inconclusive", " → ".join(chain) + "（跳到了非预期页面）"
+                    result = ("invalid", " → ".join(chain))
+                elif url.startswith(BASE_URL + "/dashboard"):
+                    result = ("ok", " → ".join(chain))
+                else:
+                    result = ("inconclusive", " → ".join(chain) + "（跳到了非预期页面）")
+                break
             body_head = (r.text or "")[:500].lower()
             cf_mitigated = r.headers.get("cf-mitigated", "")
             if (r.status_code in (403, 429, 503) or cf_mitigated
                     or "just a moment" in body_head or "challenge-running" in body_head):
-                return "inconclusive", " → ".join(chain) + "（Cloudflare 质询）"
-            return "invalid", " → ".join(chain)
-        return "inconclusive", " → ".join(chain) + "（跳转次数过多）"
+                result = ("inconclusive", " → ".join(chain) + "（Cloudflare 质询）")
+                break
+            result = ("invalid", " → ".join(chain))
+            break
+        if result is None:
+            result = ("inconclusive", " → ".join(chain) + "（跳转次数过多）")
     except Exception as e:
-        return "inconclusive", f"请求异常: {e}"
+        result = ("inconclusive", f"请求异常: {e}")
+    _HTTP_PROBE_CACHE[cache_key] = result
+    return result
 
 
 def _select_working_cookie_subset(cookies):
     """逐个测试 Cookie 组合，找出服务端接受的子集。
-    返回 list：可用的 Cookie 子集；[]：全部无效；None：无法判断（被 CF 质询/网络异常）。"""
+    返回 list：注入浏览器时使用的 Cookie（可能是剔除明确失效项后的子集，由浏览器最终验证）；
+         []：所有组合都被服务端明确重定向到 /auth/login（Cookie 均已失效/被登出）；
+         None：无法判断（loop / CF 质询 / 网络异常），保留全部 Cookie 交给浏览器尝试。"""
     subsets = [cookies]
     if len(cookies) > 1:
         subsets.extend([[c] for c in cookies])
-    all_inconclusive = True
+    all_invalid = True
+    single_results = {}
     for subset in subsets:
         label = "+".join(str(c.get("name")) for c in subset)
         result, detail = _http_probe_dashboard(subset)
         icon = {"ok": "✅", "invalid": "❌", "loop": "🔁"}.get(result, "⚠️")
         print(f"  {icon} Cookie 探测 [{label}]: {result} | {detail}")
+        if len(subset) == 1:
+            single_results[str(subset[0].get("name"))] = result
         if result == "ok":
             return subset
-        if result != "inconclusive":
-            all_inconclusive = False
-    return None if all_inconclusive else []
+        if result != "invalid":
+            all_invalid = False
+    if all_invalid:
+        return []
+    # 出现 loop / inconclusive：不再直接否决浏览器验证，只剔除被单独判定为 invalid 的 Cookie
+    kept = [c for c in cookies
+            if single_results.get(str(c.get("name")), "inconclusive") != "invalid"]
+    return kept or None
 
 
 def _page_problem(sb) -> str:
@@ -749,6 +872,7 @@ def _open_dashboard_until_ready(sb, reconnect: bool) -> bool:
 
 def _try_cookie_login(sb) -> bool:
     """用已登录的 Cookie 直接进 /dashboard，跳过登录页与 Turnstile；失败返回 False 由调用方回退。"""
+    global KATABUMP_COOKIES_RAW
     cookies = _parse_cookies(KATABUMP_COOKIES_RAW)
     if not cookies:
         return False
@@ -759,18 +883,16 @@ def _try_cookie_login(sb) -> bool:
     print("🔎 先用 HTTP 请求校验 Cookie（观察 /dashboard 跳转链，不经过浏览器）...")
     working = _select_working_cookie_subset(cookies)
     if working == []:
-        print("  ❌ 这些 Cookie 均无法通过服务端校验（已过期/被登出/或互相冲突）")
+        print("  ❌ 这些 Cookie 均无法通过服务端校验（已过期/被登出）")
         print("     提示：请在浏览器重新登录 dashboard.katabump.com 后重新导出 KATABUMP_COOKIES；本次直接回退账号密码登录。")
         return False
     if working:
         if len(working) != len(cookies):
             kept = ", ".join(str(c.get("name")) for c in working)
-            print(f"  ✅ 服务端只接受子集 [{kept}]，后续只注入这些 Cookie")
-        else:
-            print("  ✅ Cookie 校验通过（服务端返回 dashboard 页面）")
+            print(f"  ℹ️ HTTP 探测剔除了被服务端明确拒绝的 Cookie，后续只注入 [{kept}]")
         cookies = working
     else:
-        print("  ℹ️ HTTP 探测无法判断（被 Cloudflare 质询/网络异常），继续用浏览器尝试")
+        print("  ℹ️ HTTP 探测无法判断（loop/被 Cloudflare 质询/网络异常），仍交给浏览器验证")
 
     # 2) 打开一次登录页：过 Cloudflare 页面级校验并读取站点自己的 Cookie
     try:
@@ -801,6 +923,7 @@ def _try_cookie_login(sb) -> bool:
         pass
     if _open_dashboard_until_ready(sb, reconnect=False):
         print(f"✅ Cookie 登录成功！(URL: {sb.get_current_url()}, Title: {sb.get_title() or ''})")
+        _refresh_cookie_cache(sb)
         return True
     # 有些情况下第一次跳转页还没稳定，再重新导航一次
     _ensure_connected(sb)
@@ -813,6 +936,7 @@ def _try_cookie_login(sb) -> bool:
         ok, problem = _dashboard_state(sb)
         if ok:
             print(f"✅ Cookie 登录成功！(URL: {sb.get_current_url()}, Title: {sb.get_title() or ''})")
+            _refresh_cookie_cache(sb)
             return True
         if problem:
             print(f"  ⚠️ 页面异常: {problem}")
@@ -828,16 +952,18 @@ def _try_cookie_login(sb) -> bool:
     return False
 
 
-def _load_cookie_cache() -> str:
-    """读取上次账密登录成功后保存的 Cookie 缓存（仅单账号模式启用）。"""
+def _load_cookie_cache(quiet: bool = False) -> str:
+    """读取上次登录成功后保存的 Cookie 缓存（仅单账号模式启用）。
+    quiet=True 时静默读取（不打印，用于内部再次确认缓存内容，避免重复刷同一条日志）。"""
     if len(ACCOUNTS) != 1:
         return ""
     try:
         if os.path.exists(COOKIE_CACHE_FILE):
             raw = open(COOKIE_CACHE_FILE, "r", encoding="utf-8").read().strip()
             if raw:
-                names = ", ".join(c["name"] for c in _parse_cookies(raw))
-                print(f"🍪 未配置 KATABUMP_COOKIES，使用上次登录自动保存的 Cookie 缓存（{names}）")
+                if not quiet:
+                    names = ", ".join(c["name"] for c in _parse_cookies(raw))
+                    print(f"🍪 未配置 KATABUMP_COOKIES，使用上次登录自动保存的 Cookie 缓存（{names}）")
                 return raw
     except Exception as e:
         print(f"⚠️ 读取 Cookie 缓存失败: {e}")
@@ -845,23 +971,29 @@ def _load_cookie_cache() -> str:
 
 
 def _save_cookie_cache(sb) -> str:
-    """账密登录成功后，把会话 Cookie 保存到缓存文件，供下一次运行免登录复用。
-    仅保存 katabump_s / kata_t / remember_web_*，不打印 Cookie 值。"""
+    """把当前浏览器里的会话 Cookie 保存到缓存文件，供下一次运行免登录复用。
+    仅保存 katabump_s / kata_t / remember_web_*，不打印 Cookie 值；同时打印保存项的有效期与
+    未缓存的第一方 Cookie 名，便于确认跨天复用是否可行。"""
     if len(ACCOUNTS) != 1:
         return ""
     try:
         _ensure_connected(sb)
         cookies = sb.driver.get_cookies() or []
     except Exception as e:
-        print(f"  ⚠️ 登录后读取浏览器 Cookie 失败: {e}")
+        print(f"  ⚠️ 读取浏览器 Cookie 失败: {e}")
         return ""
     keep = []
+    ignored = []
     for c in cookies:
         n = str(c.get("name") or "")
+        if not n:
+            continue
         if n in SESSION_COOKIE_NAMES or n.startswith("remember_web"):
-            keep.append({"name": n, "value": str(c.get("value", ""))})
+            keep.append({"name": n, "value": str(c.get("value", "")), "expiry": c.get("expiry")})
+        elif not _is_cloudflare_cookie(n):
+            ignored.append(n)
     if not any(c["name"] == "katabump_s" for c in keep):
-        print("  ⚠️ 登录成功但浏览器里没有 katabump_s，跳过保存 Cookie 缓存")
+        print("  ⚠️ 浏览器里没有 katabump_s，跳过保存 Cookie 缓存")
         return ""
     raw = "; ".join(f"{c['name']}={c['value']}" for c in keep)
     try:
@@ -872,10 +1004,32 @@ def _save_cookie_cache(sb) -> str:
             os.chmod(COOKIE_CACHE_FILE, 0o600)
         except Exception:
             pass
-        print(f"  💾 已保存登录 Cookie（{', '.join(c['name'] for c in keep)}）到 {COOKIE_CACHE_FILE}，下次运行将自动复用")
+        brief = []
+        for c in keep:
+            exp = c.get("expiry")
+            if isinstance(exp, (int, float)) and exp > 0:
+                expire_at = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(exp))
+                brief.append(f"{c['name']}(至 {expire_at})")
+            else:
+                brief.append(f"{c['name']}(会话 Cookie)")
+        print(f"  💾 已保存会话 Cookie（{', '.join(brief)}）到 {COOKIE_CACHE_FILE}，下次运行将自动复用")
+        if ignored:
+            print(f"  ℹ️ 其他未缓存的站点 Cookie: {', '.join(sorted(set(ignored)))}")
     except Exception as e:
         print(f"  ⚠️ 保存 Cookie 缓存失败: {e}")
     return raw
+
+
+def _refresh_cookie_cache(sb):
+    """Cookie 登录成功时，把浏览器里最新的会话 Cookie 回写缓存（服务端可能刷新了 Cookie），
+    让下次运行拿到最新值；失败不影响当前流程。"""
+    global KATABUMP_COOKIES_RAW
+    try:
+        saved = _save_cookie_cache(sb)
+        if saved:
+            KATABUMP_COOKIES_RAW = saved
+    except Exception:
+        pass
 
 
 def _fill_login_form(sb, email, password) -> bool:
@@ -935,7 +1089,7 @@ def login(sb, email, password) -> bool:
     if KATABUMP_COOKIES_RAW.strip():
         if _try_cookie_login(sb):
             return True
-        cached = _load_cookie_cache()
+        cached = _load_cookie_cache(quiet=True)
         if cached and cached.strip() != KATABUMP_COOKIES_RAW.strip():
             print("🍪 环境变量里的 Cookie 未通过，改用上次登录自动保存的 Cookie 缓存重试...")
             KATABUMP_COOKIES_RAW = cached
@@ -963,6 +1117,10 @@ def login(sb, email, password) -> bool:
         _save_debug(sb, "login_load_fail")
         return False
     if not _pass_turnstile_on_login(sb):
+        if _CAN_SWITCH_NODE:
+            print("❌ 登录界面的 Turnstile 验证失败（多节点模式：不在同一出口 IP 上重试，交由主流程切换到下一个节点）")
+            _save_debug(sb, "login_turnstile_fail")
+            return False
         print("🔄 Turnstile 未通过，刷新登录页重新加载组件后重试一次...")
         _save_debug(sb, "login_turnstile_fail_1st")
         _ensure_connected(sb)
@@ -998,9 +1156,9 @@ def login(sb, email, password) -> bool:
     _save_debug(sb, "login_failed")
     return False
 
-def _read_alert(sb):
+def _read_alert(sb, timeout=4):
     try:
-        el = sb.find_element("div.alert", timeout=4)
+        el = sb.find_element("div.alert", timeout=timeout)
         return (el.text or "").strip()
     except Exception:
         return ""
@@ -1086,6 +1244,7 @@ def _confirm_second_renew(sb):
     """处理二次确认弹窗：点第二次 Renew，然后等待被动 ALTCHA 自动完成"""
     print("\n🔄 检查是否有二次确认弹窗...")
     alert_text = _read_alert(sb)
+    prev_alert = (alert_text or "").strip()
     if alert_text and ("changing the server type" in alert_text.lower()
                        or "startup command" in alert_text.lower()):
         print(f"⚠️ 检测到确认弹窗，点击第二次 Renew...")
@@ -1113,8 +1272,17 @@ def _confirm_second_renew(sb):
             print("✅ JS 第二次点击确认按钮")
     else:
         print("ℹ️ 无二次确认弹窗，继续等待...")
-    print("⏳ 等待 30 秒（被动 ALTCHA 自动验证中）...")
-    time.sleep(30)
+    # 原先是固定 sleep(30)；结果提示往往几秒内就出现（例如未到续期时间的提醒），
+    # 改为轮询页面提示：检测到新的 alert 就提前结束，最多等 30 秒。
+    print("⏳ 等待续期结果（被动 ALTCHA 自动验证中，最多 30 秒，检测到提示即继续）...")
+    waited = 0
+    while waited < 30:
+        time.sleep(2)
+        waited += 2
+        cur = _read_alert(sb, timeout=1)
+        if cur and cur != prev_alert:
+            print(f"  ✅ 等待 {waited} 秒后检测到页面提示")
+            break
 
 def _check_renew_result(sb):
     print("\n📋 检查续期结果...")
@@ -1209,7 +1377,7 @@ def main():
         print("🌐 未使用代理，直连访问")
     print(f"👥 共 {len(ACCOUNTS)} 个账号待处理")
     ok_count = 0
-    global LAST_EXIT_IP
+    global LAST_EXIT_IP, TG_DEFERRED, _CAN_SWITCH_NODE
     configured_max = int(os.environ.get("NODE_ATTEMPTS") or "3")
     node_tags = _proxy_node_tags()
     if node_tags:
@@ -1220,6 +1388,8 @@ def main():
         if configured_max > 1:
             print("ℹ️ 当前只有单个代理出口（重启也不会换 IP），已自动关闭重复重试；"
                   "如需多节点重试，请在 PROXY_URL 中配置多个节点链接（换行/逗号分隔）")
+    # 多节点且允许重试时：Turnstile 在坏 IP 上快速失败，交给主流程换节点
+    _CAN_SWITCH_NODE = bool(node_tags) and max_attempts > 1
     for idx, acc in enumerate(ACCOUNTS, 1):
         email = acc["email"]
         pwd   = acc["password"]
@@ -1228,32 +1398,50 @@ def main():
         print("=" * 25)
         acc_ok = False
         LAST_EXIT_IP = ""
+        attempt_summaries = []
         # 启动时工作流可能已做健康检查把 route.final 切到可用节点，这里从当前节点开始往后轮换
         cur_tag = _current_proxy_node()
         start_idx = node_tags.index(cur_tag) if cur_tag in node_tags else 0
-        for attempt in range(1, max_attempts + 1):
-            print(f"  ── 节点尝试 {attempt}/{max_attempts} ──")
-            if attempt > 1:
-                next_tag = node_tags[(start_idx + attempt - 1) % len(node_tags)]
-                _restart_proxy(route_final=next_tag)
-                prev_ip = LAST_EXIT_IP
-                new_ip = _probe_exit_ip()
-                if new_ip:
-                    print(f"  🌐 切换后出口IP: {new_ip}")
-                else:
-                    print("  ⚠️ 切换节点后无法连通（出口 IP 探测失败），跳过本次尝试")
-                    continue
-                if prev_ip and new_ip == prev_ip:
-                    print(f"  ⚠️ 切换节点后出口 IP 未变化（仍为 {new_ip}），跳过剩余重试")
+        # 重试期间通知先暂存：失败尝试的通知不发（避免“登录失败”后又推“续期成功”），
+        # 最终成功时发本次尝试的结果通知；全部失败时合并成一条“节点尝试均失败”。
+        TG_DEFERRED = True
+        TG_QUEUE.clear()
+        try:
+            for attempt in range(1, max_attempts + 1):
+                print(f"  ── 节点尝试 {attempt}/{max_attempts} ──")
+                TG_QUEUE.clear()
+                attempt_tag = node_tags[(start_idx + attempt - 1) % len(node_tags)] if node_tags else ""
+                if attempt > 1:
+                    next_tag = attempt_tag
+                    _restart_proxy(route_final=next_tag)
+                    prev_ip = LAST_EXIT_IP
+                    new_ip = _probe_exit_ip()
+                    if new_ip:
+                        print(f"  🌐 切换后出口IP: {new_ip}")
+                    else:
+                        print("  ⚠️ 切换节点后无法连通（出口 IP 探测失败），跳过本次尝试")
+                        attempt_summaries.append(f"{next_tag}: 节点不可达（出口 IP 探测失败）")
+                        continue
+                    if prev_ip and new_ip == prev_ip:
+                        print(f"  ⚠️ 切换节点后出口 IP 未变化（仍为 {new_ip}），跳过剩余重试")
+                        break
+                if _run_account(sb_kwargs, email, pwd):
+                    acc_ok = True
+                    if node_tags:
+                        _save_preferred_node(attempt_tag)
+                    _flush_tg_queue()
                     break
-            if _run_account(sb_kwargs, email, pwd):
-                acc_ok = True
-                break
+                reason = _drain_tg_queue_summary() or "未知原因"
+                attempt_summaries.append(f"{attempt_tag or f'第{attempt}次尝试'}: {reason}")
+        finally:
+            TG_DEFERRED = False
+            TG_QUEUE.clear()
         if acc_ok:
             ok_count += 1
         else:
             print(f"❌ 账号 {email} 所有尝试均失败")
-            send_tg_message("❌", "节点尝试均失败", f"共尝试 {max_attempts} 次")
+            detail = "；".join(attempt_summaries) if attempt_summaries else f"共尝试 {max_attempts} 次"
+            send_tg_message("❌", "节点尝试均失败", detail)
     print("\n" + "#" * 25)
     print(f"  全部账号处理完毕: {ok_count}/{len(ACCOUNTS)} 成功")
     print("#" * 25)

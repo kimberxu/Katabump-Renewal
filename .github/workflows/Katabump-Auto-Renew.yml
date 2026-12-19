@@ -31,6 +31,14 @@ jobs:
           (google-chrome --version || google-chrome-stable --version || true)
           python -c "import seleniumbase, selenium; print('seleniumbase', seleniumbase.__version__, '| selenium', selenium.__version__)" || true
 
+      - name: Restore session cookie cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .session_cache
+          key: katabump-cookie-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            katabump-cookie-
+
       - name: Start Proxy (sing-box)
         env:
           PROXY_URL: ${{ secrets.PROXY_URL }}
@@ -60,6 +68,27 @@ jobs:
           echo "--- proxy connectivity test (auto switch dead nodes) ---"
           NODES=$(python proxy_handler.py --list-nodes)
           echo "candidate outbounds: $NODES"
+          # 优先选择上次成功登录/续期用过的节点（曾经被 Turnstile 放行的出口）；不可达时循环会自动试下一个
+          PREF=""
+          if [ -f .session_cache/preferred_node.txt ]; then
+            PREF=$(tr -dc 'A-Za-z0-9._-' < .session_cache/preferred_node.txt)
+          fi
+          if [ -n "$PREF" ]; then
+            case " $NODES " in
+              *" $PREF "*)
+                echo "preferred node from last success: $PREF"
+                REST=""
+                for TAG in $NODES; do
+                  [ "$TAG" = "$PREF" ] || REST="$REST $TAG"
+                done
+                NODES="$PREF $REST"
+                ;;
+              *)
+                echo "preferred node $PREF not in current node list, ignoring"
+                PREF=""
+                ;;
+            esac
+          fi
           ACTIVE=""
           for TAG in $NODES; do
             CUR=$(python proxy_handler.py --current-final)
@@ -90,14 +119,6 @@ jobs:
           echo "--- singbox.log (tail) ---"
           tail -8 singbox.log || true
 
-      - name: Restore session cookie cache
-        uses: actions/cache/restore@v4
-        with:
-          path: .session_cache
-          key: katabump-cookie-${{ github.run_id }}
-          restore-keys: |
-            katabump-cookie-
-
       - name: Run Renew Script
         env:
           USERS_JSON: ${{ secrets.USERS_JSON }}
@@ -114,11 +135,11 @@ jobs:
           xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python3 main.py 2>&1 | tee renew.log
 
       - name: Save session cookie cache
-        if: always() && hashFiles('.session_cache/katabump_cookies.txt') != ''
+        if: always() && hashFiles('.session_cache/**') != ''
         uses: actions/cache/save@v4
         with:
           path: .session_cache
-          key: katabump-cookie-${{ github.run_id }}
+          key: katabump-cookie-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Upload Artifacts
         if: always()
