@@ -49,25 +49,46 @@ jobs:
           python proxy_handler.py
           echo "Starting sing-box..."
           nohup ./sing-box run -c config.json > singbox.log 2>&1 &
-          sleep 24
-          echo "--- singbox.log ---"
-          cat singbox.log || true
+          sleep 4
           echo "--- health check ---"
           if ! pgrep -f "./sing-box" > /dev/null; then
             echo "❌ sing-box process not running"
+            cat singbox.log || true
             exit 1
           fi
           echo "✅ sing-box process alive"
-          echo "--- proxy connectivity test ---"
-          if ! curl -s -m 30 -x http://127.0.0.1:8080 https://api.ip.sb/ip; then
-            echo ""
-            echo "❌ proxy connect FAILED — no reachable node in pool"
+          echo "--- proxy connectivity test (auto switch dead nodes) ---"
+          NODES=$(python proxy_handler.py --list-nodes)
+          echo "candidate outbounds: $NODES"
+          ACTIVE=""
+          for TAG in $NODES; do
+            CUR=$(python proxy_handler.py --current-final)
+            if [ "$TAG" != "$CUR" ]; then
+              echo "switching route.final -> $TAG ..."
+              python proxy_handler.py --set-final "$TAG"
+              pkill -9 -f "./sing-box" || true
+              sleep 1
+              nohup ./sing-box run -c config.json >> singbox.log 2>&1 &
+              sleep 4
+            fi
+            IP=$(curl -s -m 15 -x http://127.0.0.1:8080 https://api.ip.sb/ip || true)
+            if [ -n "$IP" ]; then
+              echo "✅ proxy OK via $TAG"
+              echo "$IP"
+              echo "  <- proxy OK"
+              ACTIVE="$TAG"
+              break
+            fi
+            echo "⚠️ outbound $TAG unreachable, trying next..."
+          done
+          if [ -z "$ACTIVE" ]; then
+            echo "❌ proxy connect FAILED — no reachable node in PROXY_URL"
+            echo "--- singbox.log (tail) ---"
+            tail -30 singbox.log || true
             exit 1
-          else
-            echo ""
-            echo "  <- proxy OK"
-            grep -iE "urltest|selected|node-" singbox.log | tail -5 || true
           fi
+          echo "--- singbox.log (tail) ---"
+          tail -8 singbox.log || true
 
       - name: Restore session cookie cache
         uses: actions/cache/restore@v4

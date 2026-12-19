@@ -43,7 +43,7 @@
 - `hy2：hy2://password@host:port?sni=xxx
 - `sock5：socks5://user:pass@host:port
 - 
-- 支持在 `PROXY_URL` 中填写**多个节点链接**（换行 / 逗号 / 分号分隔）：脚本会生成 `node-1..node-N`，重试时逐个切换节点，并在切换后校验出口 IP 是否真的变化；只有 1 个节点时不会做无意义的重复重试。
+- 支持在 `PROXY_URL` 中填写**多个节点链接**（换行 / 逗号 / 分号分隔）：脚本会生成 `node-1..node-N`，workflow 启动 sing-box 后逐个探测节点并自动切换到第一个可用节点（`proxy_handler.py --list-nodes / --current-final / --set-final <tag>`），主程序重试时从当前节点开始继续往后轮换，并在切换后校验出口 IP 是否真的变化；只有 1 个节点时不会做无意义的重复重试。
 - `KATABUMP_COOKIES`：已登录账号的 Cookie，配置后优先用它直接进入 `/dashboard`，**跳过登录页和 Turnstile**；未生效/过期时自动回退账号密码登录
   - 获取方式：用 `tools/export_katabump_cookies.js` 在浏览器控制台导出（贴到 DevTools Console 运行；`katabump_s`/`kata_t` 若为 HttpOnly，按脚本内说明用 `kbCookiesFromCurl(\`...\`)` 从 Copy as cURL 文本里提取）
   - 也可以手动：DevTools → Network → 复制 `/dashboard` 请求的整行 `Cookie:` 值（`name=value; name2=value2`），或直接粘贴 JSON 对象/数组

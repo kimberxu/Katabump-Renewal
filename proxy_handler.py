@@ -394,7 +394,79 @@ def _parse_proxy_uri(uri):
     raise ValueError(f"Unsupported protocol: {scheme}")
 
 
+def _read_config(path="config.json"):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _write_config(cfg, path="config.json"):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2, ensure_ascii=False)
+
+
+def _candidate_tags(cfg):
+    """可用于健康检查/轮换的 outbound tag 列表。
+    多节点（node-1..node-N）逐个返回；单节点 / urltest 池模式只返回当前 final。"""
+    outs = [o for o in (cfg.get("outbounds") or []) if isinstance(o, dict)]
+    final = str((cfg.get("route") or {}).get("final") or "proxy")
+    if any(o.get("type") in ("urltest", "selector") for o in outs):
+        return [final]
+    nodes = [str(o.get("tag")) for o in outs if str(o.get("tag", "")).startswith("node-")]
+    if len(nodes) > 1:
+        return nodes
+    return [final]
+
+
+def _set_route_final(tag: str) -> int:
+    try:
+        cfg = _read_config()
+    except Exception as e:
+        print(f"❌ 读取 config.json 失败: {e}")
+        return 1
+    tags = [str(o.get("tag")) for o in (cfg.get("outbounds") or []) if isinstance(o, dict)]
+    if tag not in tags:
+        print(f"❌ config.json 中不存在 outbound: {tag}")
+        return 1
+    route = cfg.setdefault("route", {})
+    old = route.get("final")
+    route["final"] = tag
+    _write_config(cfg)
+    print(f"route.final: {old} -> {tag}")
+    return 0
+
+
+def run_cli(args) -> int:
+    """命令行辅助（供工作流做节点健康检查/切换，输出不含任何节点地址或凭据）：
+      --list-nodes          打印候选 outbound tag（空格分隔）
+      --current-final       打印当前 route.final
+      --set-final <tag>     修改 config.json 的 route.final"""
+    if args[0] == "--list-nodes":
+        try:
+            cfg = _read_config()
+        except Exception as e:
+            print(f"❌ 读取 config.json 失败: {e}")
+            return 1
+        print(" ".join(_candidate_tags(cfg)))
+        return 0
+    if args[0] == "--current-final":
+        try:
+            cfg = _read_config()
+        except Exception as e:
+            print(f"❌ 读取 config.json 失败: {e}")
+            return 1
+        print(str((cfg.get("route") or {}).get("final") or ""))
+        return 0
+    if args[0] == "--set-final" and len(args) == 2:
+        return _set_route_final(args[1])
+    print("Usage: proxy_handler.py [--list-nodes | --current-final | --set-final <tag>]")
+    return 2
+
+
 def main():
+    args = sys.argv[1:]
+    if args:
+        sys.exit(run_cli(args))
+
     proxy_url = os.environ.get("PROXY_URL", "").strip()
     if not proxy_url:
         print("PROXY_URL is empty, skipping sing-box config generation.")

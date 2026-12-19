@@ -178,6 +178,14 @@ def _proxy_node_tags():
     return tags if len(tags) > 1 else []
 
 
+def _current_proxy_node() -> str:
+    """返回 config.json 里当前 route.final（启动时的健康检查可能已切到 node-K）。"""
+    cfg = _load_proxy_config()
+    if not cfg:
+        return ""
+    return str((cfg.get("route") or {}).get("final") or "")
+
+
 def _requests_proxies():
     if os.environ.get("IS_PROXY", "false").lower() == "true":
         proxy_str = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:8080"
@@ -225,7 +233,7 @@ def _restart_proxy(route_final=None):
         )
     finally:
         log.close()
-    time.sleep(26)
+    time.sleep(5)
     try:
         with open("singbox.log", "rb") as f:
             lines = f.read().decode("utf-8", "ignore").splitlines()
@@ -1174,10 +1182,13 @@ def main():
         print("=" * 25)
         acc_ok = False
         LAST_EXIT_IP = ""
+        # 启动时工作流可能已做健康检查把 route.final 切到可用节点，这里从当前节点开始往后轮换
+        cur_tag = _current_proxy_node()
+        start_idx = node_tags.index(cur_tag) if cur_tag in node_tags else 0
         for attempt in range(1, max_attempts + 1):
             print(f"  ── 节点尝试 {attempt}/{max_attempts} ──")
             if attempt > 1:
-                next_tag = node_tags[(attempt - 1) % len(node_tags)]
+                next_tag = node_tags[(start_idx + attempt - 1) % len(node_tags)]
                 _restart_proxy(route_final=next_tag)
                 prev_ip = LAST_EXIT_IP
                 new_ip = _probe_exit_ip()
