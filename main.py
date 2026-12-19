@@ -465,20 +465,52 @@ def _parse_cookies(raw: str):
     return cookies
 
 
-def _inject_cookies(sb, cookies) -> int:
-    """通过 CDP Network.setCookie 把 Cookie 写入 dashboard.katabump.com。"""
+def _is_cloudflare_cookie(name: str) -> bool:
+    """Cloudflare 相关 Cookie（cf_clearance / __cf_bm / CF_VERIFIED_DEVICE_* 等）
+    绑定导出时的 IP 与 UA，注入到 CI 里不但无效，还可能让 Cloudflare 进入重定向循环。"""
+    n = (name or "").strip().lower()
+    if n in ("cf_clearance", "__cf_bm", "__cfruid", "__cflb", "_cfuvid",
+             "__cf_logged_in", "optanonconsent"):
+        return True
+    return n.startswith("__cf") or n.startswith("cf_chl") or n.startswith("cf_verified")
+
+
+def _inject_cookies(sb, cookies, site_cookies=None):
+    """通过 CDP Network.setCookie 注入 Cookie。
+    尽量复用站点自己设置的 Cookie 的 domain/path（site_cookies），避免出现同名不同域的
+    重复 Cookie 导致登录态错乱（容易出现 ERR_TOO_MANY_REDIRECTS）。
+    返回 (成功数, 跳过数)。"""
+    site_cookies = site_cookies or {}
+    fallback_domain = ""
+    for sc in site_cookies.values():
+        d = str(sc.get("domain") or "")
+        if "katabump.com" in d:
+            fallback_domain = d
+            break
     ok = 0
+    skipped = 0
     for c in cookies:
         name = c.get("name")
         if not name or c.get("value") is None:
             continue
+        if _is_cloudflare_cookie(name):
+            skipped += 1
+            continue
         params = {
             "name": str(name),
             "value": str(c.get("value")),
-            "url": BASE_URL + "/",
-            "path": c.get("path") or "/",
             "secure": True,
         }
+        ref = site_cookies.get(name)
+        if ref and ref.get("domain"):
+            params["domain"] = ref["domain"]
+            params["path"] = c.get("path") or ref.get("path") or "/"
+        elif fallback_domain:
+            params["domain"] = fallback_domain
+            params["path"] = c.get("path") or "/"
+        else:
+            params["url"] = BASE_URL + "/"
+            params["path"] = c.get("path") or "/"
         if c.get("httpOnly"):
             params["httpOnly"] = True
         try:
@@ -486,20 +518,58 @@ def _inject_cookies(sb, cookies) -> int:
             ok += 1
         except Exception as e:
             print(f"  ⚠️ 注入 Cookie {name} 失败: {e}")
-    return ok
+    return ok, skipped
+
+
+def _page_problem(sb) -> str:
+    """返回当前页面的异常状态（Chrome 错误页 / Cloudflare 挑战页），正常页面返回空串。"""
+    try:
+        title = (sb.get_title() or "").strip()
+    except Exception:
+        title = ""
+    low_title = title.lower()
+    if low_title in ("dashboard.katabump.com", "katabump.com") \
+            or "isn't working" in low_title or "isn\u2019t working" in low_title:
+        return f"Chrome 错误页（标题: {title or '空'}）"
+    if any(k in low_title for k in ("just a moment", "attention required", "checking your browser")):
+        return f"Cloudflare 挑战页（标题: {title}）"
+    try:
+        src = (sb.get_page_source() or "").lower()
+    except Exception:
+        src = ""
+    if src:
+        for code in ("err_too_many_redirects", "err_connection", "err_name_not_resolved",
+                     "err_timed_out", "err_cert", "err_ssl", "err_empty_response"):
+            if code in src:
+                return f"Chrome 错误页（{code.upper()}）"
+        if "main-frame-error" in src:
+            return "Chrome 错误页（main-frame-error）"
+        if "challenge-running" in src or "cf-challenge" in src:
+            return "Cloudflare 挑战页"
+    return ""
+
+
+def _dashboard_state(sb):
+    """返回 (是否已真正进入 dashboard, 异常原因)。
+    URL 是 /dashboard 但页面其实是 Chrome 错误页 / CF 挑战页时不算成功。"""
+    try:
+        cur_url = sb.get_current_url().split('?')[0].lower()
+    except Exception:
+        return False, "无法读取当前 URL"
+    if not cur_url.startswith(f"{BASE_URL}/dashboard"):
+        return False, ""
+    problem = _page_problem(sb)
+    if problem:
+        return False, problem
+    return True, ""
 
 
 def _is_dashboard_page(sb) -> bool:
-    try:
-        cur_url = sb.get_current_url().split('?')[0].lower()
-        page_title = (sb.get_title() or "").lower()
-    except Exception:
-        return False
-    return cur_url.startswith(f"{BASE_URL}/dashboard") or "dashboard | katabump" in page_title
+    return _dashboard_state(sb)[0]
 
 
 def _open_dashboard_until_ready(sb, reconnect: bool) -> bool:
-    """打开 /dashboard 并等待进入；未登录被重定向到 /auth/login 时尽快返回 False。"""
+    """打开 /dashboard 并等待进入；被重定向到登录页 / 出现错误页时尽快返回 False。"""
     try:
         if reconnect:
             sb.uc_open_with_reconnect(BASE_URL + "/dashboard", reconnect_time=8)
@@ -509,8 +579,12 @@ def _open_dashboard_until_ready(sb, reconnect: bool) -> bool:
         print(f"  ⚠️ 打开 dashboard 异常: {e}")
     time.sleep(2)
     for _ in range(10):
-        if _is_dashboard_page(sb):
+        ok, problem = _dashboard_state(sb)
+        if ok:
             return True
+        if problem:
+            print(f"  ⚠️ 页面异常: {problem}")
+            return False
         try:
             cur = sb.get_current_url().lower()
         except Exception:
@@ -518,7 +592,7 @@ def _open_dashboard_until_ready(sb, reconnect: bool) -> bool:
         if "/auth/login" in cur:
             return False
         time.sleep(1)
-    return _is_dashboard_page(sb)
+    return _dashboard_state(sb)[0]
 
 
 def _try_cookie_login(sb) -> bool:
@@ -526,24 +600,56 @@ def _try_cookie_login(sb) -> bool:
     cookies = _parse_cookies(KATABUMP_COOKIES_RAW)
     if not cookies:
         return False
-    print(f"🍪 检测到 KATABUMP_COOKIES（{len(cookies)} 个），尝试 Cookie 免登录...")
-    injected = _inject_cookies(sb, cookies)
-    print(f"  🍪 已注入 {injected}/{len(cookies)} 个 Cookie，直接访问 dashboard...")
-    if _open_dashboard_until_ready(sb, reconnect=True):
-        print(f"✅ Cookie 登录成功！(URL: {sb.get_current_url()}, Title: {sb.get_title() or ''})")
-        return True
-    # 首次未生效（被重定向到登录页）：在域名内再注入一次后重试
+    names = ", ".join(str(c.get("name", "?")) for c in cookies)
+    print(f"🍪 检测到 KATABUMP_COOKIES（{len(cookies)} 个）: {names}")
+    # 先打开一次登录页：一方面过 Cloudflare 的页面级校验，另一方面读取站点自己下发的 Cookie
+    # 属性（domain/path），后面按同样的 domain 覆盖注入，避免出现同名重复 Cookie
+    try:
+        sb.uc_open_with_reconnect(BASE_URL + "/auth/login", reconnect_time=8)
+        time.sleep(2)
+    except Exception as e:
+        print(f"  ⚠️ 打开登录页异常: {e}")
     _ensure_connected(sb)
-    injected = _inject_cookies(sb, cookies)
-    print(f"  🍪 域名内再次注入 {injected}/{len(cookies)} 个 Cookie 并重试...")
+    site_cookies = {}
+    try:
+        for c in sb.driver.get_cookies() or []:
+            site_cookies[c.get("name")] = c
+        if site_cookies:
+            brief = ", ".join(f"{k}({v.get('domain')})" for k, v in site_cookies.items())
+            print(f"  🍪 站点自身 Cookie: {brief}")
+    except Exception as e:
+        print(f"  ⚠️ 读取站点 Cookie 失败: {e}")
+    injected, skipped = _inject_cookies(sb, cookies, site_cookies)
+    msg = f"  🍪 已注入 {injected}/{len(cookies)} 个 Cookie"
+    if skipped:
+        msg += f"（跳过 {skipped} 个 Cloudflare/无关 Cookie）"
+    print(msg + "，访问 dashboard...")
     if _open_dashboard_until_ready(sb, reconnect=False):
         print(f"✅ Cookie 登录成功！(URL: {sb.get_current_url()}, Title: {sb.get_title() or ''})")
         return True
+    # 有些情况下第一次跳转页还没稳定，再重新导航一次
+    _ensure_connected(sb)
+    try:
+        sb.open(BASE_URL + "/dashboard")
+    except Exception as e:
+        print(f"  ⚠️ 重新访问 dashboard 异常: {e}")
+    time.sleep(2)
+    for _ in range(6):
+        ok, problem = _dashboard_state(sb)
+        if ok:
+            print(f"✅ Cookie 登录成功！(URL: {sb.get_current_url()}, Title: {sb.get_title() or ''})")
+            return True
+        if problem:
+            print(f"  ⚠️ 页面异常: {problem}")
+            break
+        time.sleep(1)
     try:
         cur = sb.get_current_url()
+        title = sb.get_title() or ""
     except Exception:
-        cur = "(未知)"
-    print(f"  ⚠️ Cookie 登录未生效（可能已过期/被登出）。(URL: {cur})")
+        cur, title = "(未知)", ""
+    print(f"  ⚠️ Cookie 登录未生效（可能已过期/被登出）。(URL: {cur}, Title: {title})")
+    _save_debug(sb, "cookie_login_fail")
     return False
 
 
@@ -628,26 +734,35 @@ def _read_alert(sb):
     except Exception:
         return ""
 
-def _goto_server_detail(sb) -> bool:
+def _goto_server_detail(sb) -> str:
+    """返回状态：ok / not_ready（未到续期时间，已通知）/ fail（页面异常或找不到入口）"""
     print("\n🖥️  正在进入服务器续期页...")
     time.sleep(5)
     alert_text = _read_alert(sb)
     if alert_text and "can't renew" in alert_text.lower():
         print(f"ℹ️  页面顶部提示: {alert_text}")
         send_tg_message("ℹ️", "⚠️ 未到续期时间", alert_text)
-        return False
+        return "not_ready"
     see_link = None
     try:
         see_link = sb.find_element('a[href*="/servers/edit?id="]', timeout=10)
         print(f"✅ 找到链接: {see_link.get_attribute('href')}")
     except Exception:
         print("❌ 未找到 /servers/edit?id= 链接")
+        try:
+            print(f"  当前 URL: {sb.get_current_url()}")
+            print(f"  当前标题: {sb.get_title() or ''}")
+            problem = _page_problem(sb)
+            if problem:
+                print(f"  页面异常: {problem}")
+        except Exception:
+            pass
         _save_debug(sb, "servers_page_fail")
-        return False
+        return "fail"
     see_link.click()
     time.sleep(5)
     print(f"📄 当前页面: {sb.get_current_url()}")
-    return True
+    return "ok"
 
 def _open_renew_modal(sb) -> bool:
     print("\n🔄 查找 Renew 按钮...")
@@ -749,17 +864,24 @@ def _check_renew_result(sb):
         print("ℹ️ 未检测到明确的提示框，可能续期操作未生效")
         send_tg_message("ℹ️", "续期操作已执行", "未检测到明确提示")
 
-def renew_server(sb):
+def renew_server(sb) -> bool:
+    """返回 True 表示流程正常走完（含"未到续期时间"），False 表示续期失败。"""
     print("\n" + "#" * 25)
     print("  开始自动续期流程")
     print("#" * 25)
-    if not _goto_server_detail(sb):
-        return
+    status = _goto_server_detail(sb)
+    if status == "not_ready":
+        return True
+    if status != "ok":
+        send_tg_message("❌", "续期失败", "未能进入服务器续期页（未找到 /servers/edit 链接，页面可能异常）")
+        return False
     if not _open_renew_modal(sb):
-        return
+        send_tg_message("❌", "续期失败", "未找到 Renew 按钮或续期弹窗未弹出")
+        return False
     _submit_first_renew(sb)
     _confirm_second_renew(sb)
     _check_renew_result(sb)
+    return True
 
 def _run_account(sb_kwargs, email, pwd) -> bool:
     global CURRENT_EMAIL, LAST_EXIT_IP
@@ -776,8 +898,10 @@ def _run_account(sb_kwargs, email, pwd) -> bool:
                 pass
             try:
                 if login(sb, email, pwd):
-                    renew_server(sb)
-                    return True
+                    if renew_server(sb):
+                        return True
+                    print("\n❌ 续期流程失败，终止该账号本次尝试。")
+                    return False
                 print("\n❌ 登录失败，终止该账号续期操作。")
                 send_tg_message("❌", "登录失败", "未知")
                 return False
