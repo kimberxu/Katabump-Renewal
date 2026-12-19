@@ -78,6 +78,8 @@ jobs:
           IS_PROXY: ${{ secrets.PROXY_URL != '' && 'true' || 'false' }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          KATABUMP_COOKIES: ${{ secrets.KATABUMP_COOKIES }}
+          NODE_ATTEMPTS: ${{ vars.NODE_ATTEMPTS || secrets.NODE_ATTEMPTS }}
         run: xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24" python3 main.py
 
       - name: Upload Artifacts
@@ -90,5 +92,4 @@ jobs:
             *.html
             screenshots/
             singbox.log
-            config.json
           if-no-files-found: ignore

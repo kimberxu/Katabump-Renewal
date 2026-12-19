@@ -43,9 +43,12 @@
 - `hy2：hy2://password@host:port?sni=xxx
 - `sock5：socks5://user:pass@host:port
 - 
+- 支持在 `PROXY_URL` 中填写**多个节点链接**（换行 / 逗号 / 分号分隔）：脚本会生成 `node-1..node-N`，重试时逐个切换节点，并在切换后校验出口 IP 是否真的变化；只有 1 个节点时不会做无意义的重复重试。
+- `KATABUMP_COOKIES`：已登录账号的 Cookie，配置后优先用它直接进入 `/dashboard`，**跳过登录页和 Turnstile**；未生效/过期时自动回退账号密码登录
+  - 获取方式：浏览器手动登录（可勾选 Remember me）后，从 DevTools → Network 任意 `/dashboard` 请求的请求头里复制整行 `Cookie:` 值（`name=value; name2=value2`），或直接粘贴 JSON 对象/数组
 - `TG_BOT_TOKEN`：Telegram Bot Token（通知可选）
 - `TG_CHAT_ID`：Telegram Chat ID（通知可选）
-- `NODE_ATTEMPTS`：每个账号的最大节点重试次数，默认 `3`
+- `NODE_ATTEMPTS`：每个账号的最大节点重试次数，默认 `3`（实际生效次数不超过可用节点数；单节点时恒为 1）
 
 ### 2.3 工作流内部变量（无需手动配置）
 
@@ -72,9 +75,10 @@
      - `KATABUMP_EMAIL` + `KATABUMP_PASSWORD`
    - 可选：
      - `PROXY_URL`
+     - `KATABUMP_COOKIES`（推荐：复用已登录 Cookie，跳过登录 Turnstile）
      - `TG_BOT_TOKEN`
      - `TG_CHAT_ID`
-     - `NODE_ATTEMPTS`（不填默认 3）
+     - `NODE_ATTEMPTS`（不填默认 3；单节点时自动只跑 1 次）
 
 ### 步骤 3：手动首次运行
 

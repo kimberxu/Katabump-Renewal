@@ -18,6 +18,7 @@ Output: config.json with HTTP inbound on 127.0.0.1:8080
 """
 
 import os
+import re
 import sys
 import json
 import base64
@@ -360,49 +361,99 @@ def _build_pool_outbounds(base_out, pool_nodes):
     return outbounds
 
 
+def _split_proxy_urls(raw):
+    """支持在 PROXY_URL 里配置多个节点：换行 / 逗号 / 分号分隔。"""
+    return [
+        u.strip()
+        for u in re.split(r"[\s,;]+", raw.strip())
+        if u.strip() and "://" in u
+    ]
+
+
+def _parse_proxy_uri(uri):
+    """解析单个代理分享链接，返回 (scheme, outbound)。"""
+    scheme = uri.split("://")[0].lower()
+    if scheme == "vmess":
+        return scheme, parse_vmess(uri)
+    parsed = urlparse(uri)
+    params = parse_qs(parsed.query)
+    if scheme == "socks5":
+        return scheme, parse_socks5(parsed)
+    if scheme in ("http", "https"):
+        return scheme, parse_http(parsed)
+    if scheme == "vless":
+        return scheme, parse_vless(parsed, params)
+    if scheme in ("hy2", "hysteria2"):
+        return scheme, parse_hysteria2(parsed, params)
+    if scheme == "trojan":
+        return scheme, parse_trojan(parsed, params)
+    if scheme == "anytls":
+        return scheme, parse_anytls(parsed, params)
+    if scheme == "tuic":
+        return scheme, parse_tuic(parsed, params)
+    raise ValueError(f"Unsupported protocol: {scheme}")
+
+
 def main():
     proxy_url = os.environ.get("PROXY_URL", "").strip()
     if not proxy_url:
         print("PROXY_URL is empty, skipping sing-box config generation.")
         sys.exit(0)
 
-    scheme = proxy_url.split("://")[0].lower()
-    print(f"Parsing proxy URI ({scheme}://***)")
+    uris = _split_proxy_urls(proxy_url)
+    if not uris:
+        print("No valid proxy URI found in PROXY_URL.")
+        sys.exit(1)
 
-    if scheme == "vmess":
-        outbound = parse_vmess(proxy_url)
-    else:
-        parsed = urlparse(proxy_url)
-        params = parse_qs(parsed.query)
+    print(f"Proxy URI(s) detected: {len(uris)}  (details masked)")
+    parsed_items = []
+    for idx, uri in enumerate(uris, 1):
+        scheme = uri.split("://")[0].lower()
+        try:
+            sc, ob = _parse_proxy_uri(uri)
+            parsed_items.append((sc, ob))
+            print(f"  node #{idx}: protocol={scheme} parsed OK")
+        except Exception as e:
+            print(f"  node #{idx}: protocol={scheme} parse failed: {e}")
 
-        if scheme == "socks5":
-            outbound = parse_socks5(parsed)
-        elif scheme in ("http", "https"):
-            outbound = parse_http(parsed)
-        elif scheme == "vless":
-            outbound = parse_vless(parsed, params)
-        elif scheme in ("hy2", "hysteria2"):
-            outbound = parse_hysteria2(parsed, params)
-        elif scheme == "trojan":
-            outbound = parse_trojan(parsed, params)
-        elif scheme == "anytls":
-            outbound = parse_anytls(parsed, params)
-        elif scheme == "tuic":
-            outbound = parse_tuic(parsed, params)
-        else:
-            print(f"Unsupported protocol: {scheme}")
-            sys.exit(1)
+    if not parsed_items:
+        print("No valid proxy node parsed from PROXY_URL.")
+        sys.exit(1)
 
-    # If the base proxy is anytls and a pool.json exists, expand into
-    # multiple node outbounds + a urltest group (auto-pick a reachable node).
-    outbounds = [outbound, {"type": "direct", "tag": "direct"}]
-    if scheme == "anytls":
+    outbounds = None
+    final_tag = "proxy"
+    proto_desc = ""
+    node_count = len(parsed_items)
+
+    # anytls 单节点 + pool.json：沿用池模式（节点 + urltest）
+    if len(parsed_items) == 1 and parsed_items[0][0] == "anytls":
         pool = _load_pool()
         if pool:
-            node_obs = _build_pool_outbounds(outbound, pool)
+            node_obs = _build_pool_outbounds(parsed_items[0][1], pool)
             if node_obs:
                 outbounds = node_obs
-                print(f"  Pool mode: {len(pool)} nodes + urltest")
+                final_tag = "proxy"
+                proto_desc = "anytls (pool + urltest)"
+                node_count = len(pool)
+                print(f"  Pool mode: {node_count} nodes + urltest")
+
+    if outbounds is None:
+        if len(parsed_items) == 1:
+            scheme, outbound = parsed_items[0]
+            outbound["tag"] = "proxy"
+            outbounds = [outbound, {"type": "direct", "tag": "direct"}]
+            final_tag = "proxy"
+            proto_desc = scheme
+            node_count = 1
+        else:
+            nodes = []
+            for i, (scheme, ob) in enumerate(parsed_items, 1):
+                ob["tag"] = f"node-{i}"
+                nodes.append(ob)
+            outbounds = nodes + [{"type": "direct", "tag": "direct"}]
+            final_tag = "node-1"
+            proto_desc = ",".join(sorted({s for s, _ in parsed_items}))
+            print(f"  Multi-node mode: {node_count} nodes, initial route.final=node-1")
 
     config = {
         "log": {"level": "info", "timestamp": True},
@@ -416,17 +467,17 @@ def main():
         ],
         "outbounds": outbounds,
         # Without this, curl through the HTTP inbound has no outbound to use.
-        "route": {"final": "proxy"},
+        "route": {"final": final_tag},
     }
 
-    with open("config.json", "w") as f:
+    with open("config.json", "w", encoding="utf-8") as f:
         json.dump(config, f, indent=2, ensure_ascii=False)
 
-    server = outbound.get("server", "N/A")
-    port = outbound.get("server_port", "N/A")
-    print(f"sing-box config.json generated.")
+    # 输出脱敏：只打印协议类型和节点数量，不打印 server / port / 凭据
+    print("sing-box config.json generated.")
     print(f"  Inbound: http://{LISTEN_HOST}:{LISTEN_PORT}")
-    print(f"  Outbound: {outbound['type']} -> {server}:{port}")
+    print(f"  Outbound protocol: {proto_desc}")
+    print(f"  Nodes: {node_count}  (server/port/credentials masked)")
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ TG_CHAT_ID   = os.environ.get("TG_CHAT_ID") or ""
 TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN") or ""
 
 BASE_URL = "https://dashboard.katabump.com"
+KATABUMP_COOKIES_RAW = os.environ.get("KATABUMP_COOKIES") or ""
 
 def load_accounts():
     raw = os.environ.get("USERS_JSON", "")
@@ -37,6 +38,7 @@ def load_accounts():
 
 ACCOUNTS = load_accounts()
 CURRENT_EMAIL = ""
+LAST_EXIT_IP = ""
 
 def send_tg_message(status_icon, status_text, time_left=""):
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
@@ -141,11 +143,65 @@ def _xdotool_click(x: int, y: int):
     except Exception:
         os.system(f"xdotool mousemove {x} {y} click 1 2>/dev/null")
 
-def _restart_proxy():
+def _load_proxy_config():
+    try:
+        with open("config.json", "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _proxy_node_tags():
+    """返回可显式轮换的节点 tag 列表（PROXY_URL 配了多个节点时由 proxy_handler 生成
+    node-1..node-N）。单节点或 urltest/selector 池模式返回 []，表示无法靠重启换 IP。"""
+    cfg = _load_proxy_config()
+    if not cfg:
+        return []
+    outs = cfg.get("outbounds") or []
+    if any(isinstance(o, dict) and o.get("type") in ("urltest", "selector") for o in outs):
+        return []
+    tags = [
+        o.get("tag")
+        for o in outs
+        if isinstance(o, dict) and str(o.get("tag", "")).startswith("node-")
+    ]
+    return tags if len(tags) > 1 else []
+
+
+def _probe_exit_ip(timeout=20) -> str:
+    """经代理查询当前出口 IP，用于判断切换节点是否真的生效。"""
+    try:
+        proxies = None
+        if os.environ.get("IS_PROXY", "false").lower() == "true":
+            proxy_str = os.environ.get("PROXY_SERVER", "").strip() or "http://127.0.0.1:8080"
+            proxies = {"http": proxy_str, "https": proxy_str}
+        r = requests.get("https://api.ip.sb/ip", proxies=proxies, timeout=timeout)
+        if r.status_code == 200:
+            return r.text.strip()
+        print(f"  ⚠️ 出口 IP 检测返回 HTTP {r.status_code}")
+    except Exception as e:
+        print(f"  ⚠️ 出口 IP 检测失败: {e}")
+    return ""
+
+
+def _restart_proxy(route_final=None):
     if not os.path.exists("sing-box"):
         print("  （本环境无 sing-box 可执行文件，跳过代理节点切换）")
         return
-    print("\n🔄 重启 sing-box 以切换代理节点...")
+    if route_final:
+        try:
+            cfg = _load_proxy_config()
+            if cfg is not None:
+                cfg.setdefault("route", {})["final"] = route_final
+                with open("config.json", "w", encoding="utf-8") as f:
+                    json.dump(cfg, f, indent=2, ensure_ascii=False)
+                print(f"\n🔄 切换代理节点 -> {route_final} 并重启 sing-box...")
+            else:
+                print("\n🔄 重启 sing-box（未读到 config.json，节点不变）...")
+        except Exception as e:
+            print(f"  ⚠️ 改写 config.json 失败，按原配置重启: {e}")
+    else:
+        print("\n🔄 重启 sing-box...")
     subprocess.run(["pkill", "-9", "-f", "sing-box"], capture_output=True)
     time.sleep(2)
     log = open("singbox.log", "ab")
@@ -315,6 +371,13 @@ def handle_turnstile(sb) -> bool:
     if _wait_turnstile_solved(sb, 15, "静默通过"):
         return True
 
+    # 记录尚未操作前的组件状态，便于区分"加载即失败"还是"操作后失败"
+    try:
+        sb.save_screenshot("turnstile_before_action.png")
+        print("  📸 已保存操作前的 Turnstile 状态截图: turnstile_before_action.png")
+    except Exception as e:
+        print(f"  ⚠️ 保存操作前截图失败: {e}")
+
     box = _cdp_turnstile_iframe_box(sb)
     if box:
         print(f"  📄 CDP 穿透 shadow DOM 找到 Turnstile iframe: "
@@ -357,10 +420,138 @@ def handle_turnstile(sb) -> bool:
     if _wait_turnstile_solved(sb, 8, "SB 盲点"):
         return True
 
+    # 悬停在组件上，让 Turnstile 的错误提示（错误码 / Ray ID）显示出来，供随后的失败截图识别
+    try:
+        hover_box = _cdp_turnstile_iframe_box(sb) or box
+        hover_pt = _turnstile_click_point(sb, hover_box) if hover_box else None
+        if hover_pt:
+            import pyautogui
+            pyautogui.moveTo(hover_pt[0] + 60, hover_pt[1] - 8, 0.2)
+            time.sleep(1.5)
+            print("  🖱️ 已悬停 Turnstile 组件以显示错误码")
+    except Exception as e:
+        print(f"  ⚠️ 悬停 Turnstile 组件失败: {e}")
+
     print("  ❌ Turnstile 未通过：Cloudflare 未发放 token（当前出口 IP 可能被风控）")
     return False
 
+def _parse_cookies(raw: str):
+    """解析 KATABUMP_COOKIES，支持三种格式：
+    1) 浏览器请求头里的 Cookie 字符串：name1=value1; name2=value2
+    2) JSON 对象：{"name1": "value1", ...}
+    3) JSON 数组（DevTools / 插件导出的 cookie 列表）：[{"name": ..., "value": ...}, ...]"""
+    raw = (raw or "").strip()
+    if not raw:
+        return []
+    try:
+        if raw.startswith("["):
+            arr = json.loads(raw)
+            return [c for c in arr if isinstance(c, dict) and c.get("name") and c.get("value") is not None]
+        if raw.startswith("{"):
+            obj = json.loads(raw)
+            if "name" in obj and "value" in obj:
+                return [obj]
+            return [{"name": str(k), "value": str(v)} for k, v in obj.items()]
+    except Exception as e:
+        print(f"⚠️ KATABUMP_COOKIES JSON 解析失败，改按 Cookie 头字符串处理: {e}")
+    cookies = []
+    for part in raw.replace("\n", ";").replace("\r", ";").split(";"):
+        if "=" not in part:
+            continue
+        k, v = part.split("=", 1)
+        k = k.strip()
+        if k:
+            cookies.append({"name": k, "value": v.strip()})
+    return cookies
+
+
+def _inject_cookies(sb, cookies) -> int:
+    """通过 CDP Network.setCookie 把 Cookie 写入 dashboard.katabump.com。"""
+    ok = 0
+    for c in cookies:
+        name = c.get("name")
+        if not name or c.get("value") is None:
+            continue
+        params = {
+            "name": str(name),
+            "value": str(c.get("value")),
+            "url": BASE_URL + "/",
+            "path": c.get("path") or "/",
+            "secure": True,
+        }
+        if c.get("httpOnly"):
+            params["httpOnly"] = True
+        try:
+            sb.driver.execute_cdp_cmd("Network.setCookie", params)
+            ok += 1
+        except Exception as e:
+            print(f"  ⚠️ 注入 Cookie {name} 失败: {e}")
+    return ok
+
+
+def _is_dashboard_page(sb) -> bool:
+    try:
+        cur_url = sb.get_current_url().split('?')[0].lower()
+        page_title = (sb.get_title() or "").lower()
+    except Exception:
+        return False
+    return cur_url.startswith(f"{BASE_URL}/dashboard") or "dashboard | katabump" in page_title
+
+
+def _open_dashboard_until_ready(sb, reconnect: bool) -> bool:
+    """打开 /dashboard 并等待进入；未登录被重定向到 /auth/login 时尽快返回 False。"""
+    try:
+        if reconnect:
+            sb.uc_open_with_reconnect(BASE_URL + "/dashboard", reconnect_time=8)
+        else:
+            sb.open(BASE_URL + "/dashboard")
+    except Exception as e:
+        print(f"  ⚠️ 打开 dashboard 异常: {e}")
+    time.sleep(2)
+    for _ in range(10):
+        if _is_dashboard_page(sb):
+            return True
+        try:
+            cur = sb.get_current_url().lower()
+        except Exception:
+            cur = ""
+        if "/auth/login" in cur:
+            return False
+        time.sleep(1)
+    return _is_dashboard_page(sb)
+
+
+def _try_cookie_login(sb) -> bool:
+    """用已登录的 Cookie 直接进 /dashboard，跳过登录页与 Turnstile；失败返回 False 由调用方回退。"""
+    cookies = _parse_cookies(KATABUMP_COOKIES_RAW)
+    if not cookies:
+        return False
+    print(f"🍪 检测到 KATABUMP_COOKIES（{len(cookies)} 个），尝试 Cookie 免登录...")
+    injected = _inject_cookies(sb, cookies)
+    print(f"  🍪 已注入 {injected}/{len(cookies)} 个 Cookie，直接访问 dashboard...")
+    if _open_dashboard_until_ready(sb, reconnect=True):
+        print(f"✅ Cookie 登录成功！(URL: {sb.get_current_url()}, Title: {sb.get_title() or ''})")
+        return True
+    # 首次未生效（被重定向到登录页）：在域名内再注入一次后重试
+    _ensure_connected(sb)
+    injected = _inject_cookies(sb, cookies)
+    print(f"  🍪 域名内再次注入 {injected}/{len(cookies)} 个 Cookie 并重试...")
+    if _open_dashboard_until_ready(sb, reconnect=False):
+        print(f"✅ Cookie 登录成功！(URL: {sb.get_current_url()}, Title: {sb.get_title() or ''})")
+        return True
+    try:
+        cur = sb.get_current_url()
+    except Exception:
+        cur = "(未知)"
+    print(f"  ⚠️ Cookie 登录未生效（可能已过期/被登出）。(URL: {cur})")
+    return False
+
+
 def login(sb, email, password) -> bool:
+    if KATABUMP_COOKIES_RAW.strip():
+        if _try_cookie_login(sb):
+            return True
+        print("⚠️ Cookie 方式未成功，回退到账号密码登录流程...")
     print(f"🌐 打开登录页面: {BASE_URL}/auth/login")
     sb.uc_open_with_reconnect(BASE_URL + "/auth/login", reconnect_time=8)
     time.sleep(6)
@@ -421,16 +612,12 @@ def login(sb, email, password) -> bool:
     print("⏳ 等待登录跳转...")
     for _ in range(12):
         time.sleep(1)
-        cur_url = sb.get_current_url().split('?')[0].lower()
-        page_title = sb.get_title() or ""
-        if cur_url.startswith(f"{BASE_URL}/dashboard") or "dashboard | katabump" in page_title.lower():
+        if _is_dashboard_page(sb):
             break
-    cur_url = sb.get_current_url().split('?')[0].lower()
-    page_title = sb.get_title() or ""
-    if cur_url.startswith(f"{BASE_URL}/dashboard") or "dashboard | katabump" in page_title.lower():
-        print(f"✅ 登录成功！(URL: {sb.get_current_url()}, Title: {page_title})")
+    if _is_dashboard_page(sb):
+        print(f"✅ 登录成功！(URL: {sb.get_current_url()}, Title: {sb.get_title() or ''})")
         return True
-    print(f"❌ 登录失败，页面未跳转到账户页。(URL: {sb.get_current_url()}, Title: {page_title})")
+    print(f"❌ 登录失败，页面未跳转到账户页。(URL: {sb.get_current_url()}, Title: {sb.get_title() or ''})")
     _save_debug(sb, "login_failed")
     return False
 
@@ -575,14 +762,16 @@ def renew_server(sb):
     _check_renew_result(sb)
 
 def _run_account(sb_kwargs, email, pwd) -> bool:
-    global CURRENT_EMAIL
+    global CURRENT_EMAIL, LAST_EXIT_IP
     CURRENT_EMAIL = email
     print("🚀 启动浏览器...")
     try:
         with SB(**sb_kwargs) as sb:
             try:
                 sb.open("https://api.ip.sb/ip")
-                print(f"📍  当前出口IP: {sb.get_text('body')}")
+                ip_text = (sb.get_text('body') or '').strip()
+                LAST_EXIT_IP = ip_text
+                print(f"📍  当前出口IP: {ip_text}")
             except Exception:
                 pass
             try:
@@ -620,7 +809,17 @@ def main():
         print("🌐 未使用代理，直连访问")
     print(f"👥 共 {len(ACCOUNTS)} 个账号待处理")
     ok_count = 0
-    max_attempts = int(os.environ.get("NODE_ATTEMPTS", "3"))
+    global LAST_EXIT_IP
+    configured_max = int(os.environ.get("NODE_ATTEMPTS") or "3")
+    node_tags = _proxy_node_tags()
+    if node_tags:
+        max_attempts = max(1, min(configured_max, len(node_tags)))
+        print(f"🔀 检测到 {len(node_tags)} 个可轮换节点，每个账号最多尝试 {max_attempts} 次")
+    else:
+        max_attempts = 1
+        if configured_max > 1:
+            print("ℹ️ 当前只有单个代理出口（重启也不会换 IP），已自动关闭重复重试；"
+                  "如需多节点重试，请在 PROXY_URL 中配置多个节点链接（换行/逗号分隔）")
     for idx, acc in enumerate(ACCOUNTS, 1):
         email = acc["email"]
         pwd   = acc["password"]
@@ -628,18 +827,27 @@ def main():
         print(f"  处理账号 {idx}/{len(ACCOUNTS)}: {email}")
         print("=" * 25)
         acc_ok = False
+        LAST_EXIT_IP = ""
         for attempt in range(1, max_attempts + 1):
             print(f"  ── 节点尝试 {attempt}/{max_attempts} ──")
             if attempt > 1:
-                _restart_proxy()
+                next_tag = node_tags[(attempt - 1) % len(node_tags)]
+                _restart_proxy(route_final=next_tag)
+                prev_ip = LAST_EXIT_IP
+                new_ip = _probe_exit_ip()
+                if new_ip:
+                    print(f"  🌐 切换后出口IP: {new_ip}")
+                if prev_ip and new_ip and new_ip == prev_ip:
+                    print(f"  ⚠️ 切换节点后出口 IP 未变化（仍为 {new_ip}），跳过剩余重试")
+                    break
             if _run_account(sb_kwargs, email, pwd):
                 acc_ok = True
                 break
         if acc_ok:
             ok_count += 1
         else:
-            print(f"❌ 账号 {email} 所有节点尝试均失败")
-            send_tg_message("❌", "节点尝试均失败", f"{max_attempts} 次不同代理节点")
+            print(f"❌ 账号 {email} 所有尝试均失败")
+            send_tg_message("❌", "节点尝试均失败", f"共尝试 {max_attempts} 次")
     print("\n" + "#" * 25)
     print(f"  全部账号处理完毕: {ok_count}/{len(ACCOUNTS)} 成功")
     print("#" * 25)
